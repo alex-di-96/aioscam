@@ -214,6 +214,14 @@ the manager does not depend on aiohttp.
 401 codes a page can react to: `session_invalid`, `session_expired`, `session_revoked`,
 `session_required`, `init_data_used`; 503 `busy` means `max_sessions` was reached.
 
+**Third-party scripts on the page.** A session protects requests, not the page: every script
+the page includes runs with its rights and can read `initData` and the session key. That is why
+the demo pages keep their libraries (Chart.js, Vue) next to the pages, in
+`examples/webapp/vendor/`, with recorded versions and checksums, instead of loading them from a
+CDN. The only external script is the official MAX bridge `https://st.max.ru/js/max-web-app.js`.
+In your own mini-app, host libraries yourself or include them with an `integrity` attribute and
+an exact version.
+
 ### Size-limited downloads
 
 ```python

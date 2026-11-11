@@ -13,7 +13,9 @@
 <title>AioScam WebApp — Vue</title>
 <script src="https://st.max.ru/js/max-web-app.js"></script>
 <script src="max-bridge.js"></script>
-<script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+<!-- Vue 3.5.45 — локальная копия (см. vendor/README.md): страница с ключом сессии
+     не исполняет код с чужих адресов и не зависит от доступности CDN. -->
+<script src="vendor/vue.global.prod.js"></script>
 <style>
   :root {
     --bg:#0f0f0f; --surface:#1a1a1a; --border:#2a2a2a;

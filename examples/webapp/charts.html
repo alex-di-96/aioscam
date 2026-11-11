@@ -20,7 +20,9 @@
 <title>AioScam WebApp — Charts</title>
 <script src="https://st.max.ru/js/max-web-app.js"></script>
 <script src="max-bridge.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<!-- Chart.js 4.6.1 — локальная копия (см. vendor/README.md): страница с ключом сессии
+     не исполняет код с чужих адресов и не зависит от доступности CDN. -->
+<script src="vendor/chart.umd.min.js"></script>
 <style>
   :root {
     --bg:#0f0f0f; --surface:#1a1a1a; --border:#2a2a2a;

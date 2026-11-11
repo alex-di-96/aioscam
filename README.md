@@ -105,11 +105,12 @@ Details: [ROADMAP](ROADMAP.md#v030--2026-11-10), [MAX upstream sync](docs/UPSTRE
 - Use `X-Max-Bot-Api-Secret`, and supply the same secret to `subscribe_webhook()` and
   your webhook handler.
 
-Verification (2026-11-11): **1220 passed, 6 skipped** on Python 3.12.3 and on
+Verification (2026-11-11): **1232 passed, 6 skipped** on Python 3.12.3 and on
 Python 3.9.25 (the six skips need optional Pillow). The suite includes the Node
 checks of the page-side code (`tests/test_max_bridge.js`, `tests/test_max_session.js`);
-the demo pages were also driven in a real headless browser. Paid live tests are
-excluded with `--ignore=tests/live`. Not verified against a live MAX client in
+the demo pages were also driven in a real headless browser with every third-party
+host blocked. Paid live tests are excluded with `--ignore=tests/live`.
+Not verified against a live MAX client in
 this release: contact signatures, the restored `add_chat_members`,
 `notify=False`, and WebApp sessions inside the MAX client.
 

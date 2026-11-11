@@ -3,10 +3,13 @@
 import hashlib
 import hmac
 import json
+import re
 import time
+from html.parser import HTMLParser
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -150,3 +153,94 @@ async def test_miniapp_ai_entry_sends_menu_only_when_enabled(delivery_demo, monk
         }
     else:
         transport.request.assert_not_awaited()
+
+
+# ── Third-party code on the demo pages ────────────────────────────────────────
+#
+# A script loaded by a mini-app page runs with the page's rights: it can read
+# initData and the session key. The demo therefore keeps its libraries next to
+# the pages (examples/webapp/vendor) instead of pulling them from a CDN.
+
+WEBAPP_DIR = Path(__file__).resolve().parents[1] / "examples" / "webapp"
+DEMO_PAGES = ["index.html", "index-vue.html", "charts.html", "table.html"]
+# The official MAX bridge is the one script a page must take from another host:
+# the platform requires it and publishes no versioned copy to keep locally.
+ALLOWED_REMOTE_HOSTS = {"st.max.ru"}
+
+
+class _LoadedResources(HTMLParser):
+    """Collects every address a page loads by itself (links the user clicks are not loading)."""
+
+    LOADING = {("script", "src"), ("link", "href"), ("iframe", "src"), ("img", "src"),
+               ("source", "src"), ("embed", "src"), ("object", "data")}
+
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if (tag, name) in self.LOADING and value:
+                self.urls.append(value)
+
+
+def loaded_resources(page):
+    parser = _LoadedResources()
+    parser.feed((WEBAPP_DIR / page).read_text(encoding="utf-8"))
+    return parser.urls
+
+
+@pytest.mark.parametrize("page", DEMO_PAGES)
+def test_demo_pages_load_code_only_from_their_own_host_and_the_max_bridge(page):
+    for url in loaded_resources(page):
+        parts = urlsplit(url)
+        if parts.scheme or parts.netloc:            # absolute or protocol-relative address
+            assert parts.scheme == "https", f"{page}: {url} is not loaded over https"
+            assert parts.hostname in ALLOWED_REMOTE_HOSTS, f"{page} loads code from {parts.hostname}"
+        elif not url.startswith("data:"):
+            # A local address must point at a file that is really shipped with the demo.
+            assert (WEBAPP_DIR / parts.path).is_file(), f"{page}: {url} does not exist"
+
+
+@pytest.mark.parametrize("page", DEMO_PAGES)
+def test_demo_pages_do_not_import_remote_code_from_inline_scripts(page):
+    text = (WEBAPP_DIR / page).read_text(encoding="utf-8")
+    # import("https://…"), importScripts(…), @import url(https://…) — the same risk without a tag.
+    remote_import = re.compile(r"""(?:\bimport\s*\(?\s*|importScripts\s*\(\s*|@import\s+(?:url\()?)["']?(?:https?:)?//""")
+    assert not remote_import.search(text), f"{page} imports code from another host"
+
+
+def recorded_checksums():
+    """`file` → SHA-256 from the table in examples/webapp/vendor/README.md."""
+    readme = (WEBAPP_DIR / "vendor" / "README.md").read_text(encoding="utf-8")
+    return dict(re.findall(r"^\| `([\w.-]+)` \|.*\| `([0-9a-f]{64})` \|$", readme, flags=re.M))
+
+
+def test_vendored_libraries_match_the_recorded_checksums():
+    recorded = recorded_checksums()
+    shipped = {path.name for path in (WEBAPP_DIR / "vendor").glob("*.js")}
+    assert shipped, "the demo pages need their libraries"
+    # Every library is listed, and nothing is listed that is not shipped.
+    assert set(recorded) == shipped
+    for name, digest in recorded.items():
+        actual = hashlib.sha256((WEBAPP_DIR / "vendor" / name).read_bytes()).hexdigest()
+        assert actual == digest, f"{name} differs from the version recorded in vendor/README.md"
+
+
+def test_every_vendored_library_is_used_and_has_its_licence():
+    used = {Path(url).name for page in DEMO_PAGES for url in loaded_resources(page) if url.startswith("vendor/")}
+    assert used == set(recorded_checksums())
+    licences = {path.name for path in (WEBAPP_DIR / "vendor").glob("LICENSE-*")}
+    assert licences == {"LICENSE-chartjs.md", "LICENSE-vue.txt"}
+
+
+@pytest.mark.parametrize("name", ["chart.umd.min.js", "vue.global.prod.js"])
+async def test_demo_serves_the_vendored_libraries(delivery_demo, name):
+    demo, _ = delivery_demo
+    async with TestClient(TestServer(demo.build_web_app())) as client:
+        response = await client.get(f"{demo.WEBAPP_PATH}/vendor/{name}")
+        assert response.status == 200
+        assert "javascript" in response.headers["Content-Type"]
+        assert await response.read() == (WEBAPP_DIR / "vendor" / name).read_bytes()
+        # No credentials are needed for a public library, and none must be asked for.
+        assert "WWW-Authenticate" not in response.headers
