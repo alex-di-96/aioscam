@@ -2,6 +2,9 @@
 
 **v0.2.2** | [English](../en/README.md)
 
+Локальные изменения после v0.2.2: [исправления и миграция](../../README.md#unreleased--api-refresh-and-review-fixes),
+[актуальные контракты MAX API](../MAX_API_REFERENCE.md).
+
 ## Оглавление
 
 1. [Установка](#установка)
@@ -28,6 +31,199 @@
 22. [Конфигурация](#конфигурация)
 
 ---
+
+## Что нового в 0.3.0
+
+Полный список — в [ROADMAP](../../ROADMAP.md); что изменилось у MAX — в
+[справочнике API](../MAX_API_REFERENCE.md#сверка-10-ноября-2026).
+
+### Фильтры-функции
+
+Фильтром может быть обычная функция (sync или async). Раньше такая функция молча
+пропускалась, и обработчик срабатывал для всех.
+
+```python
+async def is_master(event) -> bool:
+    return await db.role_of(event.user_id) == "master"
+
+@router.message_created(Command("close"), is_master)
+async def close_task(event, command_args=None):
+    ...
+
+# функция может вернуть dict — его ключи придут аргументами обработчика
+def with_user(event):
+    user = users.get(event.user_id)
+    return {"user": user} if user else False
+
+@router.callback_query(F.callback_data.startswith("task:"), with_user)
+async def on_task(event, user):
+    ...
+```
+
+### Ответ на нажатие кнопки
+
+```python
+from aioscam.middleware import CallbackAnswerMiddleware
+
+dp.add_middleware(CallbackAnswerMiddleware())   # закроет нажатие, если обработчик забыл
+
+@router.callback_query(F.callback_data == "done")
+async def on_done(event):
+    await event.answer_callback("Готово")        # всплывающее уведомление
+    await event.hide_keyboard("<b>Закрыто</b>", format="html")
+```
+
+### Параллельная обработка и корректная остановка
+
+```python
+await dp.start_polling(
+    bot,
+    concurrent_updates=True,   # медленный обработчик не задерживает других пользователей
+    handle_signals=True,       # SIGTERM/SIGINT → штатное закрытие хранилища и реестра
+)
+```
+
+В режиме по умолчанию пачка событий обрабатывается целиком до следующего опроса.
+С `concurrent_updates=True` события одного пользователя по-прежнему идут строго по
+порядку, но события, обрабатывавшиеся в момент аварийного завершения, повторно не придут.
+
+### Текст без разметки
+
+```python
+from aioscam.enums import ParseMode
+from aioscam.utils.formatting import escape_html
+
+bot = Bot(parse_mode=ParseMode.HTML)
+
+# чужой текст — без разметки, даже если у бота задан parse_mode
+await event.answer(user_text, format="none")
+
+# или внутри HTML-сообщения — с экранированием
+await event.answer(f"<b>Заявка:</b> {escape_html(user_text)}")
+```
+
+### Подтверждение номера телефона
+
+```python
+from aioscam.types.attachment import Contact
+
+@router.message_created(StateFilter(Auth.waiting_contact))
+async def on_contact(event):
+    contact = next((a for a in event.message.attachments or [] if isinstance(a, Contact)), None)
+    if contact is None or not contact.verify(event.bot.token, sender_id=event.user_id):
+        await event.answer("Отправьте свой номер кнопкой «Поделиться контактом»")
+        return
+    phone = contact.phone        # подписан MAX и принадлежит отправителю
+```
+
+Подпись есть только у контакта, отправленного кнопкой `request_contact`. Номер, набранный
+текстом, и карточка, прикреплённая через 📎, владение номером не подтверждают.
+
+### WebApp за обратным прокси
+
+```python
+from aioscam.webapp.aiohttp import WebAppFailGuard, WebAppMiddleware
+
+app = web.Application(middlewares=[
+    WebAppMiddleware(
+        bot_token=BOT_TOKEN,
+        max_age=3600,
+        fail_guard=WebAppFailGuard(),
+        trusted_proxies=["127.0.0.1"],   # nginx на том же хосте
+    ),
+])
+```
+
+Без `trusted_proxies` все запросы приходят с адреса прокси, и `WebAppFailGuard` после
+нескольких неудачных попыток одного сканера блокирует всех пользователей. Ответ 401 теперь
+содержит фиксированный текст и поле `code` (`invalid_signature`, `expired`, `malformed`).
+
+### Сессии WebApp с автообновлением
+
+`initData` — это «пропуск на предъявителя»: кто получил строку, тот действует от имени
+пользователя, пока она не истечёт. Если проверять её в каждом запросе, приходится выбирать:
+длинный срок (утёкшая строка работает сутки) или короткий (открытое мини-приложение
+нужно переоткрывать каждый час). Получить свежую `initData` без переоткрытия MAX не даёт.
+
+Сессии снимают этот выбор:
+
+```python
+from aioscam.webapp import WebAppSessionManager
+from aioscam.webapp.aiohttp import WebAppMiddleware
+
+sessions = WebAppSessionManager(
+    bot_token=BOT_TOKEN,
+    key_ttl=900,                 # ключ живёт 15 минут, страница обновляет его сама
+    session_ttl=12 * 3600,       # через 12 часов мини-приложение придётся открыть заново
+    db_path=".aioscam/bot.db",   # сессии переживают перезапуск бота (не обязательно)
+)
+app = web.Application(middlewares=[
+    WebAppMiddleware(bot_token=BOT_TOKEN, sessions=sessions),
+])
+app.on_startup.append(lambda _: sessions.start())
+app.on_cleanup.append(lambda _: sessions.close())
+```
+
+На странице (`examples/webapp/max-bridge.js`):
+
+```js
+const session = new MaxBridge().createSession({
+  onExpired: () => showBanner("Сессия истекла — откройте мини-приложение заново"),
+});
+const me = await session.json("/me");                       // GET /api/me
+await session.json("/send", { json: { text: "привет" } });  // POST с JSON
+session.events("/events", { events: { bot_message: (data) => render(data) } });
+```
+
+Что происходит:
+
+1. Страница один раз отправляет `initData` на `POST /api/session`. Сервер принимает её только
+   свежей (`init_data_max_age`, по умолчанию 5 минут) и только один раз, а в ответ выдаёт
+   случайный ключ. Маршруты `/session`, `/session/refresh`, `/session/ticket`, `/session/close`
+   обслуживает сам `WebAppMiddleware` — регистрировать их не нужно.
+2. Остальные запросы идут с заголовком `Authorization: MaxSession <ключ>`. Обычные маршруты
+   «сырую» `initData` больше не принимают (ответ 401, `code: "session_required"`) — иначе
+   украденная строка обходила бы сессии. На время, пока у пользователей в кэше старая версия
+   страницы, можно включить `allow_init_data=True`.
+3. Пока страница открыта, она меняет ключ на новый (в половине срока жизни). Заменённый ключ
+   действует ещё `grace` секунд и гаснет.
+4. Страницу закрыли или телефон уснул дольше `key_ttl` — ключ умирает сам. Пользователь
+   увидит ваш `onExpired` и откроет мини-приложение заново.
+5. Поток событий открывается по одноразовому билету (`?ticket=...`, живёт 30 секунд):
+   в адрес и в журнал веб-сервера не попадает ничего, что можно использовать повторно.
+
+Что получает тот, кто украл данные:
+
+| Украдено | Результат |
+|---|---|
+| `initData` | Ничего, если страница уже открыла сессию; в любом случае ничего через 5 минут |
+| Ключ сессии | Доступ до ближайшей смены ключа. Если вор обновит ключ сам, настоящая страница предъявит уже заменённый — сервер закроет сессию целиком (`code: "session_revoked"`) |
+| Билет потока | Ничего: билет одноразовый и уже использован |
+
+Заблокировали сотрудника — закройте его открытые мини-приложения сразу:
+
+```python
+await sessions.revoke_user(user_id)
+```
+
+В обработчиках ничего не меняется: `request["webapp_init_data"]` заполнен как раньше, рядом
+появляется `request["webapp_session"]`. С другим веб-сервером (FastAPI и т. п.) вызывайте
+`sessions.open()`, `sessions.refresh()` и `sessions.authenticate()` из своих маршрутов —
+менеджер не зависит от aiohttp.
+
+Коды ответа 401, на которые может реагировать страница: `session_invalid`, `session_expired`,
+`session_revoked`, `session_required`, `init_data_used`; 503 `busy` — достигнут `max_sessions`.
+
+### Скачивание файлов с ограничением размера
+
+```python
+from aioscam.exceptions import DownloadTooLargeError
+
+try:
+    data = await bot.download_file_bytes(url, token, max_bytes=20 * 1024 ** 2)
+except DownloadTooLargeError:
+    await event.answer("Файл больше 20 МБ")
+```
 
 ## Установка
 
@@ -166,7 +362,7 @@ await bot.add_chat_members(chat_id=123, user_ids=[456, 789])
 await bot.remove_member_chat(chat_id=123, user_id=456)
 ```
 
-### Команды и информация бота
+### Команды и версия SDK
 
 ```python
 from aioscam.types.command import BotCommand
@@ -174,7 +370,7 @@ await bot.set_my_commands([
     BotCommand(name="start", description="Запустить бота"),
     BotCommand(name="help", description="Справка"),
 ])
-await bot.set_bot_info(name="Мой бот", description="Описание бота")
+print(bot.framework_version)  # Версия установленной сборки, без HTTP-запроса.
 ```
 
 ---
@@ -428,7 +624,7 @@ keyboard = builder.build().to_dict()
 await event.answer("Выберите:", keyboard=keyboard)
 ```
 
-**Типы кнопок:** `callback`, `link`, `chat`, `message` (switch), `clipboard`, `open_app`, `request_contact`, `request_geo_location`
+**Типы кнопок:** `callback`, `link`, `message`, `clipboard`, `open_app`, `request_contact`, `request_geo_location` (тип `chat` в текущей документации MAX отсутствует; `KeyboardBuilder.chat()` оставлен для совместимости)
 
 ---
 
@@ -557,14 +753,21 @@ async def sse_handler(request):
     return await events.stream(request, user_id=data.user.id)
 
 # в любом другом месте бота:
-await events.publish(user_id=123, {"type": "bot_message", "text": "привет из бота"})
+await events.publish(user_id=123, event="bot_message", data={"text": "привет из бота"})
 await events.broadcast({"type": "announcement", "text": "деплой завершён"})
 ```
 
-`EventSource` (браузерный API под SSE) не умеет ставить кастомные заголовки, поэтому страница
-передаёт `initData` через query-параметр: `GET /api/events?initData=<raw>`.
-`WebAppMiddleware` принимает `initData` из `Authorization: MaxWebApp <raw>`, заголовка
-`X-Webapp-Init-Data` или `?initData=` — именно в этом порядке.
+`EventSource` (браузерный API под SSE) не умеет ставить кастомные заголовки. Без сессий
+страница передаёт `initData` через query-параметр: `GET /api/events?initData=<raw>`
+(`WebAppMiddleware` принимает `initData` из `Authorization: MaxWebApp <raw>`, заголовка
+`X-Webapp-Init-Data` или `?initData=` — именно в этом порядке). Адрес запроса попадает в журнал
+веб-сервера, поэтому для боевых мини-приложений включайте
+[сессии](#сессии-webapp-с-автообновлением): поток тогда открывается по одноразовому билету.
+
+Поток закрывается вместе с правом, по которому он открыт: когда истекает `initData`
+(`auth_date + max_age`) или заканчивается сессия. Перед закрытием сервер отправляет событие
+`auth_expired`, чтобы страница отличала «доступ закончился» от «связь пропала». До 0.3.0 срок
+проверялся только при подключении, и уже открытый поток работал сколько угодно.
 
 ### Защита `/api/*` роутов
 

@@ -1,6 +1,184 @@
 # AioScam Roadmap
 
-## v0.2.2 — Current (2026-07-11)
+## v0.3.0 — (2026-11-10)
+
+Релиз по итогам полного ревью: весь код фреймворка перечитан и сверен с официальной
+документацией и SDK MAX (синхронизация 2026-11-10), боты на фреймворке перепроверены на
+новом дереве, AI-ветка доведена до работы под реальной нагрузкой.
+Источники сверки и что изменилось у MAX: [docs/UPSTREAM_REVIEW_AND_AI_PLAN.md](docs/UPSTREAM_REVIEW_AND_AI_PLAN.md).
+
+### Исправленные дефекты (каждый воспроизведён до исправления)
+
+- [x] **Загрузка видео и аудио** падала с «Upload response is not valid JSON»: сервер загрузки
+  отвечает `<retval>1</retval>`, токен приходит из `POST /uploads` (документация MAX, Go SDK).
+  Регрессия октябрьских правок; тест, закреплявший ошибочное допущение, заменён.
+- [x] **Фильтр-функция молча игнорировалась** — обработчик срабатывал для всех (проверка
+  доступа, написанная функцией, не работала). Теперь вызываются sync/async-функции
+  (результат `bool`, `dict` или `FilterResult`); неподдерживаемый объект → `TypeError` при
+  регистрации обработчика.
+- [x] `A & B` терял данные фильтров (`command_args` и т.п.); `&`/`|`/`~` понимают
+  `magic_filter`, FSM `State` и функции.
+- [x] Middleware, не вернувший результат `await handler(event)`, скрывал соседние роутеры.
+- [x] `Dispatcher()` требовал `MAX_BOT_TOKEN` в окружении, даже если токен передан в `Bot(token=...)`.
+- [x] Обработчик обязан был называть параметр `event`; теперь событие передаётся и
+  позиционно, поддержаны `**kwargs`, внедряется `bot`, `data` передаётся всегда.
+- [x] `event.answer()` падал на событиях без отправителя (посты каналов).
+- [x] Успехом считался только HTTP 200 (теперь любой 2xx); JSON разбирается независимо от
+  `Content-Type`.
+- [x] `Underline` давал жирный текст (`__x__`), `Mention` — неверную схему. По официальной
+  таблице: `++x++` и `[Имя](max://user/<id>)`; добавлены `Highlight`, `Heading`, `Quote`.
+- [x] `get_me()` отдавал устаревшие команды после `set_my_commands()`; добавлен `get_me(refresh=True)`.
+- [x] Перед каждой отправкой медиа была фиксированная пауза 2 с; теперь первая попытка сразу,
+  повторы только на `attachment.not.ready` (по коду ошибки, как в официальных SDK).
+
+### Безопасность
+
+- [x] **Журнал без персональных данных**: тела запросов и входящие события (тексты, имена,
+  телефоны) пишутся только на DEBUG и в обрезанном виде; ошибки разбора события не цитируют
+  его содержимое.
+- [x] **Токен бота не уходит на чужой хост** при абсолютном URL в запросе.
+- [x] **WebApp 401 не отражает ввод**: ответ содержит фиксированный текст и стабильный `code`
+  (`invalid_signature` / `expired` / `malformed`), без подсказок сервера и без имён параметров
+  из запроса (закрывает цепочку XSS через `innerHTML` на фронтенде).
+- [x] **`WebAppFailGuard` за обратным прокси** банил всех пользователей сразу. Новый параметр
+  `WebAppMiddleware(trusted_proxies=[...])`; адрес клиента берётся из `X-Forwarded-For` только
+  от доверенных прокси. Память счётчика ограничена (`max_tracked`).
+- [x] **SSE**: лимит потоков на пользователя (вытесняется самый старый), общий лимит (503),
+  ограниченная очередь событий на поток; имя события не может внедрить поле SSE.
+- [x] **Поток SSE закрывается вместе с правом, по которому открыт.** Раньше возраст `initData`
+  проверялся только при подключении: кто успел открыть поток, получал события сколько угодно —
+  и после истечения срока, и после блокировки. Теперь поток завершается в момент
+  `auth_date + max_age` (или когда заканчивается сессия), перед закрытием отправляется событие
+  `auth_expired`; после истечения не доставляется ни одно событие.
+- [x] **Сессии WebApp** (`aioscam/webapp/session.py`, по желанию): `initData` предъявляется один
+  раз и только свежей, дальше работает короткоживущий ключ, который страница сама обновляет.
+  Повторное предъявление той же `initData` отклоняется (сравнение по подписи, а не по строке —
+  перестановка параметров не помогает). Заменённый ключ, предъявленный повторно, закрывает
+  сессию целиком. Потоки событий открываются по одноразовым билетам — в адрес и журнал
+  веб-сервера не попадает ничего многоразового. В базу пишутся только хэши ключей.
+- [x] **`.env` чужого проекта**: при editable-установке импорт фреймворка из другого проекта
+  подгружал `.env` каталога самого фреймворка (утечка dev-токена). Теперь читается `.env`
+  запускаемого проекта; отключение — `AIOSCAM_NO_DOTENV=1`.
+- [x] **Файл базы** `.aioscam/bot.db` и его каталог создаются с правами только для владельца.
+- [x] **Опросы**: текст, написанный пользователями, отправляется без разметки; голос, закрытие и
+  результаты принимаются только из чата опроса.
+- [x] **Подписанный контакт**: `Contact.verify(bot_token, sender_id)` проверяет
+  `hash == HMAC-SHA256(токен, vcf_info)` и принадлежность контакта отправителю;
+  `Contact.phone`, `.full_name`, `.user_id`.
+- [x] **Скачивание**: `max_bytes` (исключение `DownloadTooLargeError`), запись без перехода по
+  символической ссылке, `make_temp_file()` с непредсказуемым именем.
+- [x] **Webhook**: предупреждение при запуске без секрета; проверка формы секрета; некорректное
+  тело → 400; неразбираемое событие подтверждается и пропускается.
+- [x] `RateLimitConfig.retry_after_max` (120 с): чрезмерное ожидание по 429 не блокирует обработчик.
+- [x] Сегменты путей (`chat_id`, ссылка чата) кодируются.
+
+### Новые возможности
+
+- [x] `WebAppSessionManager` + `WebAppMiddleware(sessions=..., allow_init_data=False)`: маршруты
+  `/session`, `/session/refresh`, `/session/ticket`, `/session/close` обслуживает сам middleware;
+  `revoke_user(user_id)` закрывает открытые мини-приложения заблокированного пользователя;
+  `db_path` — сессии переживают перезапуск. Клиентская часть — класс `MaxSession` в
+  `examples/webapp/max-bridge.js` (`bridge.createSession()`, `session.json()`, `session.events()`,
+  `onExpired`). Демо `examples/webapp_bot.py` и все четыре страницы переведены на сессии.
+- [x] `examples/live_checks.py` — команды `/check_*` для ручной приёмки на настоящем клиенте MAX
+  (подпись контакта, разметка, `notify=False`, уведомление и автоответ на кнопку, видео/аудио
+  туда и обратно, `add_chat_members`). Отдельным ботом или `LIVE_CHECKS=1` в `webapp_bot.py`.
+- [x] `start_polling(concurrent_updates=True, max_concurrent_updates=64, shutdown_timeout=10)` —
+  медленный обработчик не задерживает других пользователей; порядок событий одного
+  пользователя сохраняется. По умолчанию прежний режим (пачка обрабатывается до следующего опроса).
+- [x] `start_polling(handle_signals=True)` — корректная остановка по SIGINT/SIGTERM;
+  `stop_polling()` прерывает ожидающий long poll сразу.
+- [x] `event.answer_callback()`, `event.reply()`, `event.mid`; `hide_keyboard(format=...)`.
+- [x] `aioscam.middleware.CallbackAnswerMiddleware` — закрывает нажатие кнопки, если обработчик
+  не ответил (в том числе при исключении).
+- [x] `format="none"` / `ParseMode.NONE` — отправка без разметки при заданном `parse_mode` бота.
+- [x] `send_photo(photo="https://...")` без загрузки; `notify=` в `send_message`/`edit_message`.
+- [x] `subscribe_webhook(url, update_types=..., secret=...)` с проверкой по документации;
+  `AiohttpWebhookHandler(ack_timeout=25)` — долгий обработчик подтверждается до тайм-аута MAX (30 с).
+- [x] `MessageEntity.extract()` (смещения в UTF-16), `user_link`, `user_id`; `MarkupType`;
+  `Video.video_type`.
+- [x] `create_webapp_deep_link()`; проверка длины payload диплинка; `escape_html()`.
+- [x] Bridge-пример: `bridge.permissions` (камера/микрофон, MAX Bridge, октябрь 2026).
+
+### Изменения MAX, учтённые в релизе
+
+- [x] Имя загружаемого файла ≤ 200 символов (ноябрь 2026) — длинное имя обрезается с сохранением расширения.
+- [x] `notify` зависит от платформы (ноябрь 2026) — описано в докстринге.
+- [x] `POST /chats/{chatId}/members`: уведомление об удалении отозвано, метод «ограничен» —
+  `add_chat_members()` снова отправляет запрос (≤ 100 ID) вместо `RemovedMethodError`.
+- [x] `video_type` у видео-вложений (Go SDK 2.4.6).
+- [x] Лимиты `PATCH /me/commands` (≤ 32 команд, имя 1–64, описание 1–128) проверяются до запроса.
+
+### AI-ветка
+
+- [x] `AIUsageLimiter(per_minute, per_day)` — лимит платных генераций на пользователя.
+- [x] `SQLiteHistoryStore(ttl=...)` — история диалога переживает рестарт (общая база бота).
+- [x] Индикатор «печатает» на время генерации; пометка ответа, обрезанного по лимиту токенов.
+- [x] `OpenAIChat.complete_detailed()` / `ChatAssistant.ask_detailed()` → `AICompletion`
+  (токены, причина остановки, request id); параметр `temperature`.
+- [x] Диагностика провайдера в журнале без текста запросов: статус, код ошибки, request id, время.
+- [x] Пример `examples/ai_bot.py`: лимиты, история, `concurrent_updates=True`.
+
+### Проверки
+
+- **1220 passed, 6 skipped** (Python 3.12.3) и **1220 passed, 6 skipped** (Python 3.9.25 —
+  первый реальный прогон на заявленном минимуме); было 959. Шесть пропусков — опциональный Pillow.
+- Клиентский код (`max-bridge.js`): `tests/test_max_bridge.js` и `tests/test_max_session.js`
+  (19 проверок) запускаются из pytest, если установлен Node. `git diff --check` — без замечаний.
+- Сессии: 12 намеренных поломок защитных строк — тесты ловят каждую. Демо-страницы прогнаны
+  в настоящем headless-браузере (открытие сессии, запросы, поток, фоновое обновление ключа,
+  перезагрузка, закрытие сессии сервером) — на localhost, без клиента MAX.
+- Два прикладных бота, собранных на фреймворке, проходят свои наборы тестов на новой версии
+  (701; 37 + 18; 27).
+- Платные live-тесты исключены (`--ignore=tests/live`); живые проверки в клиенте MAX не проводились.
+
+### Не проверено вживую (нужна проверка на тестовом боте)
+
+- [ ] Подпись контакта `request_contact` на настоящем событии (реализовано по документации).
+- [ ] Восстановленный `add_chat_members` — что именно «ограничено» на стороне MAX.
+- [ ] `notify=False` в диалоге и группе; `notification` в `POST /answers` (в документации поля
+  нет, есть сообщение сообщества, что уведомление не отображается).
+- [ ] Отображение `++подчёркнутый++`, `^^выделенный^^`, `# заголовок`, `> цитата`.
+- [ ] Кнопки AI-меню и обычные команды демо-бота в клиенте MAX (ждёт с октября).
+- [ ] Сессии WebApp в настоящем клиенте MAX: что `initData` доступна на каждой странице
+  мини-приложения и что `sessionStorage` сохраняется при переходе между страницами (в браузере
+  без MAX проверено; если хранилище недоступно, после перехода потребуется открыть заново).
+
+### Следующая итерация
+
+- Лимит 2 сообщения/с на чат (сейчас общий лимитер + повтор по 429).
+- Надёжная очередь webhook с дедупликацией повторных доставок.
+- Потоковая генерация AI (stream) с редактированием сообщения, инструменты.
+- Экранирование Markdown — в документации MAX синтаксис экранирования не описан.
+- Заголовки `X-Max-Client-*` (их начали слать официальные SDK) — вопрос открыт: требований
+  к сторонним клиентам MAX не публиковал.
+
+### История: что вошло в 0.3.0 из октябрьской работы
+
+- [x] Сверка с коммитами официальных Go/TS SDK команды MAX от 2026-10-19:
+  [результаты и дальнейший план](docs/UPSTREAM_REVIEW_AND_AI_PLAN.md).
+- [x] Middleware с `next()` без await, сохранение полей типизированных вложений,
+  неполные события сообщений в WebApp-примере, рабочие Command(prefixes=...).
+- [x] AI text MVP: Timeweb Gateway / OpenAI, bounded RAM-история по bot/chat/user,
+  `/ai`, `/ai_reset`, кнопки, опциональное подключение к WebApp-демо и offline-тесты.
+- [x] Live-проверка Gateway: openai/gpt-6-luna, 1 passed, контекст и reset.
+- [x] Сверка с официальным MAX API: [справочник и источники](docs/MAX_API_REFERENCE.md).
+- [x] WebApp: однократное URL-декодирование, отклонение дублирующихся параметров,
+  fallback `WebAppData` из URL-фрагмента в примере Bridge.
+- [x] Сохранение типов HTTP-ошибок, работающий retry 429 с учётом `Retry-After`.
+- [x] Webhook: официальный заголовок секрета, общий `feed_update()` с реестром,
+  HTTP 500 при ошибке обработчика вместо ложного подтверждения доставки.
+- [x] Backlog: сохранение уже полученных событий при сбое следующей страницы,
+  collapse по реальному автору callback; ожидание завершения пачки перед записью маркера.
+- [x] Router: первый совпавший обработчик завершает поиск даже с `None`;
+  middleware родителя применяется к дочерним роутерам.
+- [x] SQLite: атомарные транзакции голосования, блокировка соединения до завершения
+  потока при отмене coroutine, безопасное повторное закрытие компонентов.
+- [x] API: `PATCH /me/commands`, `DELETE /subscriptions`, корректное чтение сообщений
+  и видео, callback-клавиатура внутри сообщения, `disable_link_preview`, комментарии.
+- [x] Редактирование текста сохраняет вложения; `sync()` не вызывает удалённый листинг.
+
+## v0.2.2 — (2026-07-11)
 
 ### Миграция Max API v2 (дедлайн Max: 19 июля 2026)
 
@@ -63,10 +241,9 @@
 - `examples/webapp_bot.py` обновлён: интерактивный демо-фронтенд (`index.html` и т.д.) переехал
   с `/` на `/app` — в Max bot dashboard как Mini App URL регистрируется `WEBAPP_URL + /app`,
   а bare `WEBAPP_URL` отдаёт только `HomePage`
-- No-JS ограничение задокументировано как платформенное, не решаемое на уровне фреймворка: Max
-  передаёт `initData` только через инжектируемый клиентом JS-объект `window.WebApp`
-  (`examples/webapp/max-bridge.js:41`), URL-фрагмент fallback (как `tgWebAppData` у Telegram)
-  у Max нет — без выполнения JS сервер не может получить подписанные данные вообще
+- Уточнение после сверки API: `initData` доступен через `window.WebApp` и через
+  `WebAppData` в URL-фрагменте. Прежнее утверждение об отсутствии fragment fallback
+  было ошибочным. Без JS сервер всё равно не получает фрагмент браузерного URL.
 - Тесты: `tests/test_webapp_homepage.py` (11 тестов, 615/615 всего)
 
 ### `WebAppMiddleware` — 404/401 split, `api_prefix`, `WebAppFailGuard` (`aioscam/webapp/aiohttp.py`, `aioscam/webapp/failguard.py`)
@@ -196,19 +373,24 @@ Documented in `docs/ru/README.md` and `docs/en/README.md` (FSM/StateGuard sectio
 
 ### Telemetry + auto_telemetry flag (2026-06-15)
 
-`Bot(auto_telemetry=True)` (default on, independent from `auto_brand`):
+`Bot(auto_telemetry=True)` (default on):
 fire-and-forget anonymous usage ping `POST https://yasvc.ru/cgi-bin/botlog`
 on `start_polling()` / `handle_webhook()` start.
 
+Startup never waits for the statistics endpoint. A missing response, HTTP error,
+connection failure or timeout does not block startup or disable bot features.
+One background attempt is made, with no retries or remote activation check.
+
 - Payload: `{"event": "polling_start"|"webhook_start", "version": __version__, "bot_id": <int|None>}`
-  (`bot_id` only included if `_me` already cached, e.g. via `_ensure_branding`)
+  (`bot_id` only included if `_me` already cached, e.g. via `get_me()`)
 - `Bot._send_telemetry()` (`aioscam/bot/bot.py`): `timeout=5s`, `allow_redirects=False`,
   all exceptions (connection errors, timeouts) silently swallowed — never affects bot operation
 - Sent via `asyncio.create_task()` (not awaited) from `Dispatcher.start_polling`/`handle_webhook`
   (`aioscam/dispatcher/dispatcher.py`), wrapped in `try/except TypeError` for mocked bots in tests
 - Opt-out: `Bot(auto_telemetry=False)`
 - No new dependencies — reuses `aiohttp` session via `AioScamClient._get_session()`
-- Tests: `tests/test_bot_send.py::TestSendTelemetry` (5 tests)
+- Tests: `tests/test_bot_send.py::TestSendTelemetry` (5 tests) and
+  `tests/test_startup_telemetry.py` (6 polling/webhook outage scenarios).
 
 ### Live testing session — bugs found (2026-06-04)
 
@@ -282,7 +464,8 @@ Fix: added `quote(payload, safe='')` to the group deep link URL.
 ### Async integrity + Webhook fixes (коммит da9e787)
 ✅ **I18n** — убран блокирующий `open()` в `__init__`, добавлен `async def reload()` через `aiofiles`
 ✅ **I18n `lazy=True`** — пропуск синхронной загрузки при создании внутри event loop
-✅ **`AiohttpWebhookHandler`** — добавлена валидация `X-Max-Secret-Token` (было полностью отсутствовала)
+✅ **`AiohttpWebhookHandler`** — добавлена проверка секрета; использовавшийся тогда
+`X-Max-Secret-Token` заменён в v0.3.0 на официальный `X-Max-Bot-Api-Secret`.
 ✅ **`Dispatcher.handle_webhook()`** — `shutdown_event` заменён на `SIGINT`/`SIGTERM` signal handlers (раньше зависал навечно)
 ✅ **`Dispatcher.stop_webhook()`** — программная остановка webhook-сервера
 ✅ **`examples/webhook_bot.py`** — `WEBHOOK_SECRET` из env, signal shutdown, убран `while True: sleep(3600)`
@@ -352,7 +535,6 @@ Fix: added `quote(payload, safe='')` to the group deep link URL.
 ### v0.1.6.2 (2026-05-28)
 ✅ Markdown/HTML formatting (`format` param)
 ✅ `BotCommand` + `set_my_commands()` — меню команд бота
-✅ `set_bot_info()` — обновление описания бота
 ✅ `one_time_keyboard` через middleware
 ✅ Cleanup middleware — авто-удаление предыдущих сообщений бота
 ✅ 11 новых декораторов событий
@@ -436,11 +618,12 @@ Fix: added `quote(payload, safe='')` to the group deep link URL.
 - [ ] Plugin system
 - [ ] Media download helpers (высокоуровневые)
 - [ ] Sticker/animation поддержка
-- [ ] **AI-интеграция** — готовый клиент для подключения LLM к боту "из коробки"
-  - Timeweb Cloud AI Gateway (унифицированный доступ к нескольким моделям)
-  - GigaChat (Sber)
-  - Архитектура: отдельный модуль (`aioscam.ai` или extra `aioscam[ai]`), не тащить SDK провайдеров
-    в core-зависимости
+- [x] **AI-интеграция, текстовый MVP** — `aioscam.ai`, extra `aioscam[ai]`,
+  Timeweb AI Gateway / OpenAI, примеры и контрактные тесты:
+  [инструкция](docs/AI_GATEWAY.md). Live Gateway проверен; кнопки в клиенте MAX — в списке
+  ручных проверок 0.3.0.
+- [ ] Streaming / Responses / tools и дополнительные провайдеры (включая GigaChat)
+  — отдельные этапы, не входят в готовый текстовый MVP.
 - [ ] **`aioscam.webapp` — серверный модуль для мини-приложений Max**
   Max WebApps — обычные веб-приложения (HTML/CSS/JS) на HTTPS-хостинге разработчика, открываемые
   в WebView клиента через `OpenAppButton`. Бот-сторона нужна только для:

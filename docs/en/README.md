@@ -2,6 +2,9 @@
 
 **v0.2.2** | [Русский](../ru/README.md)
 
+Local changes after v0.2.2: [fixes and migration](../../README.md#unreleased--api-refresh-and-review-fixes),
+[current MAX API contracts](../MAX_API_REFERENCE.md).
+
 ## Table of Contents
 
 1. [Installation](#installation)
@@ -28,6 +31,199 @@
 22. [Configuration](#configuration)
 
 ---
+
+## What's new in 0.3.0
+
+Full list: [ROADMAP](../../ROADMAP.md); what changed on the MAX side:
+[API reference](../MAX_API_REFERENCE.md).
+
+### Callable filters
+
+A plain function (sync or async) can be a filter. Such a function used to be
+skipped silently, so the handler ran for everyone.
+
+```python
+async def is_master(event) -> bool:
+    return await db.role_of(event.user_id) == "master"
+
+@router.message_created(Command("close"), is_master)
+async def close_task(event, command_args=None):
+    ...
+
+# a callable may return a dict — its keys become handler arguments
+def with_user(event):
+    user = users.get(event.user_id)
+    return {"user": user} if user else False
+
+@router.callback_query(F.callback_data.startswith("task:"), with_user)
+async def on_task(event, user):
+    ...
+```
+
+### Answering a button press
+
+```python
+from aioscam.middleware import CallbackAnswerMiddleware
+
+dp.add_middleware(CallbackAnswerMiddleware())   # answers when a handler forgot to
+
+@router.callback_query(F.callback_data == "done")
+async def on_done(event):
+    await event.answer_callback("Done")          # one-time popup
+    await event.hide_keyboard("<b>Closed</b>", format="html")
+```
+
+### Concurrent updates and clean shutdown
+
+```python
+await dp.start_polling(
+    bot,
+    concurrent_updates=True,   # a slow handler does not delay other users
+    handle_signals=True,       # SIGTERM/SIGINT → storage and registry are closed
+)
+```
+
+By default a batch is processed completely before the next poll. With
+`concurrent_updates=True` one user's updates still run strictly in order, but
+updates that were in flight during a crash are not delivered again.
+
+### Plain text
+
+```python
+from aioscam.enums import ParseMode
+from aioscam.utils.formatting import escape_html
+
+bot = Bot(parse_mode=ParseMode.HTML)
+
+# somebody else's text — no markup, even with a bot-wide parse_mode
+await event.answer(user_text, format="none")
+
+# or escaped inside an HTML message
+await event.answer(f"<b>Request:</b> {escape_html(user_text)}")
+```
+
+### Verifying a phone number
+
+```python
+from aioscam.types.attachment import Contact
+
+@router.message_created(StateFilter(Auth.waiting_contact))
+async def on_contact(event):
+    contact = next((a for a in event.message.attachments or [] if isinstance(a, Contact)), None)
+    if contact is None or not contact.verify(event.bot.token, sender_id=event.user_id):
+        await event.answer("Share your own number with the button below")
+        return
+    phone = contact.phone        # signed by MAX and owned by the sender
+```
+
+Only a contact sent with a `request_contact` button is signed. A number typed as
+text, or a card attached through the clip menu, proves nothing.
+
+### WebApp behind a reverse proxy
+
+```python
+from aioscam.webapp.aiohttp import WebAppFailGuard, WebAppMiddleware
+
+app = web.Application(middlewares=[
+    WebAppMiddleware(
+        bot_token=BOT_TOKEN,
+        max_age=3600,
+        fail_guard=WebAppFailGuard(),
+        trusted_proxies=["127.0.0.1"],   # nginx on the same host
+    ),
+])
+```
+
+Without `trusted_proxies` every request arrives from the proxy address, and
+`WebAppFailGuard` bans all users after one scanner's failed attempts. The 401
+body now has a fixed text and a `code` field (`invalid_signature`, `expired`, `malformed`).
+
+### WebApp sessions with automatic renewal
+
+`initData` is a bearer credential: whoever holds the string acts as the user until it expires.
+Checking it on every request forces a choice between a long lifetime (a leaked string works for
+a day) and a short one (an open mini-app must be reopened every hour). MAX offers no way to get
+a fresh `initData` without reopening the mini-app.
+
+Sessions remove the choice:
+
+```python
+from aioscam.webapp import WebAppSessionManager
+from aioscam.webapp.aiohttp import WebAppMiddleware
+
+sessions = WebAppSessionManager(
+    bot_token=BOT_TOKEN,
+    key_ttl=900,                 # a key lives 15 minutes; the page renews it by itself
+    session_ttl=12 * 3600,       # after 12 hours the mini-app has to be reopened
+    db_path=".aioscam/bot.db",   # sessions survive a bot restart (optional)
+)
+app = web.Application(middlewares=[
+    WebAppMiddleware(bot_token=BOT_TOKEN, sessions=sessions),
+])
+app.on_startup.append(lambda _: sessions.start())
+app.on_cleanup.append(lambda _: sessions.close())
+```
+
+On the page (`examples/webapp/max-bridge.js`):
+
+```js
+const session = new MaxBridge().createSession({
+  onExpired: () => showBanner("Session expired — reopen the mini-app"),
+});
+const me = await session.json("/me");                    // GET /api/me
+await session.json("/send", { json: { text: "hi" } });   // POST with a JSON body
+session.events("/events", { events: { bot_message: (data) => render(data) } });
+```
+
+What happens:
+
+1. The page sends `initData` once to `POST /api/session`. The server accepts it only while fresh
+   (`init_data_max_age`, 5 minutes by default) and only once, and answers with a random key.
+   `/session`, `/session/refresh`, `/session/ticket` and `/session/close` are served by
+   `WebAppMiddleware` itself — there are no routes to register.
+2. Every other request carries `Authorization: MaxSession <key>`. Ordinary routes no longer
+   accept raw `initData` (401, `code: "session_required"`) — otherwise a stolen string would
+   bypass the sessions. While old copies of the page are still cached in clients you can pass
+   `allow_init_data=True`.
+3. While the page is open it swaps the key for a new one at half of its lifetime. The replaced
+   key works for `grace` more seconds and then dies.
+4. When the page is closed, or the phone sleeps longer than `key_ttl`, the key dies by itself.
+   The user sees your `onExpired` and reopens the mini-app.
+5. An event stream is opened with a single-use ticket (`?ticket=...`, valid 30 seconds): nothing
+   reusable reaches the URL or the web server's access log.
+
+What a thief gets:
+
+| Stolen | Result |
+|---|---|
+| `initData` | Nothing once the page has opened its session; nothing at all after 5 minutes |
+| Session key | Access until the next renewal. If the thief renews it, the real page presents a key that was already replaced and the server closes the whole session (`code: "session_revoked"`) |
+| Stream ticket | Nothing: it is single-use and already spent |
+
+When an employee is blocked, close their open mini-apps at once:
+
+```python
+await sessions.revoke_user(user_id)
+```
+
+Handlers do not change: `request["webapp_init_data"]` is filled as before, and
+`request["webapp_session"]` appears next to it. With another web server (FastAPI etc.) call
+`sessions.open()`, `sessions.refresh()` and `sessions.authenticate()` from your own routes —
+the manager does not depend on aiohttp.
+
+401 codes a page can react to: `session_invalid`, `session_expired`, `session_revoked`,
+`session_required`, `init_data_used`; 503 `busy` means `max_sessions` was reached.
+
+### Size-limited downloads
+
+```python
+from aioscam.exceptions import DownloadTooLargeError
+
+try:
+    data = await bot.download_file_bytes(url, token, max_bytes=20 * 1024 ** 2)
+except DownloadTooLargeError:
+    await event.answer("The file is larger than 20 MB")
+```
 
 ## Installation
 
@@ -121,10 +317,10 @@ await bot.add_chat_members(chat_id=123, user_ids=[456])
 await bot.remove_member_chat(chat_id=123, user_id=456)
 ```
 
-### Bot Info
+### Bot Commands and SDK Version
 ```python
 await bot.set_my_commands([BotCommand(name="start", description="Start the bot")])
-await bot.set_bot_info(name="My Bot", description="Bot description")
+print(bot.framework_version)  # Installed SDK/build version; no HTTP request.
 ```
 
 ---
@@ -387,14 +583,22 @@ async def sse_handler(request):
     return await events.stream(request, user_id=data.user.id)
 
 # anywhere else in the bot:
-await events.publish(user_id=123, {"type": "bot_message", "text": "hi from the bot"})
+await events.publish(user_id=123, event="bot_message", data={"text": "hi from the bot"})
 await events.broadcast({"type": "announcement", "text": "deploy done"})
 ```
 
-`EventSource` (the browser API behind SSE) cannot set custom headers, so the WebApp page passes
-`initData` as a query parameter on the SSE request: `GET /api/events?initData=<raw>`.
-`WebAppMiddleware` accepts `initData` from `Authorization: MaxWebApp <raw>`, the
-`X-Webapp-Init-Data` header, or the `?initData=` query param — in that order.
+`EventSource` (the browser API behind SSE) cannot set custom headers. Without sessions the page
+passes `initData` as a query parameter: `GET /api/events?initData=<raw>` (`WebAppMiddleware`
+accepts `initData` from `Authorization: MaxWebApp <raw>`, the `X-Webapp-Init-Data` header, or
+the `?initData=` query param — in that order). A request URL ends up in the web server's access
+log, so for production mini-apps enable
+[sessions](#webapp-sessions-with-automatic-renewal): the stream is then opened with a
+single-use ticket.
+
+A stream ends together with the credential that opened it: when the `initData` expires
+(`auth_date + max_age`) or the session ends. Before closing, the server sends an `auth_expired`
+event so the page can tell "access ended" from "connection lost". Before 0.3.0 the age was
+checked only on connect, and an already open stream kept working indefinitely.
 
 ### Protecting your `/api/*` routes
 

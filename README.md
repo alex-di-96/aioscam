@@ -4,7 +4,114 @@ Async Python framework for building Max messenger bots, inspired by aiogram arch
 
 ## Version
 
-**v0.2.2** — Latest (2026-07-11)
+**v0.3.0** — Latest (2026-11-10)
+
+### What's new in v0.3.0
+
+A full review release: every module of the framework was re-read against the
+official MAX documentation and SDKs (synced on 2026-11-10), the bots built on
+it were re-tested, and the optional AI branch was hardened for real traffic.
+Details: [ROADMAP](ROADMAP.md#v030--2026-11-10), [MAX upstream sync](docs/UPSTREAM_REVIEW_AND_AI_PLAN.md),
+[API reference](docs/MAX_API_REFERENCE.md), [AI guide](docs/AI_GATEWAY.md).
+
+**Fixed**
+
+- Video and audio uploads failed with "Upload response is not valid JSON": the
+  upload host answers `<retval>1</retval>` and the token comes from `POST /uploads`.
+- A plain function used as a handler filter was silently ignored, so the handler
+  ran for everyone. Callables (sync or async) are now evaluated; an unsupported
+  filter object raises `TypeError` when the handler is registered.
+- `A & B` filters lost the data of their members (`command_args`, ...).
+- A middleware that awaited the next step without returning its result hid all
+  sibling routers behind it.
+- `Dispatcher()` required `MAX_BOT_TOKEN` in the environment even when the token
+  was passed to `Bot(token=...)`.
+- `event.answer()` failed for events without a sender (channel posts).
+- Only HTTP 200 counted as success; any 2xx does now.
+- Markdown helpers produced wrong syntax: underline is `++text++` and a mention is
+  `[Name](max://user/<id>)`.
+- `get_me()` returned stale commands after `set_my_commands()`.
+
+**Security**
+
+- Request bodies and incoming updates (message texts, names, phone numbers) are
+  no longer written to the log at INFO/ERROR — only at DEBUG, clipped.
+- The bot token is never sent to a host other than the API host.
+- WebApp `401` responses no longer echo the received `initData` or server hints;
+  they carry a fixed text and a stable `code`.
+- `WebAppFailGuard` behind a reverse proxy banned all users at once; pass
+  `trusted_proxies=[...]` to `WebAppMiddleware`. Its memory is now bounded.
+- SSE streams are bounded per user, in total and in buffered events.
+- An SSE stream now ends when the `initData` (or session) it was opened with
+  expires. Before, the age was checked only on connect, so whoever connected in
+  time kept receiving events indefinitely.
+- Importing the framework from another project no longer loads the `.env` of the
+  framework's own checkout (editable installs leaked the development token).
+- New database files are created readable by their owner only.
+- Polls send user-written text as plain text and accept votes only from the chat
+  the poll was posted in.
+- `Contact.verify()` checks the MAX signature of a contact shared with
+  `request_contact` and that it belongs to the sender.
+- Downloads accept `max_bytes` and do not follow a symlink at the destination.
+
+**New**
+
+- `start_polling(concurrent_updates=True)` — one slow handler no longer delays
+  other users; per-user order is kept. `handle_signals=True` for a clean stop on
+  SIGTERM. `stop_polling()` interrupts an idle long poll at once.
+- `event.answer_callback()`, `event.reply()`, `event.mid`, and
+  `CallbackAnswerMiddleware` (dismisses the button spinner a handler forgot).
+- `format="none"` / `ParseMode.NONE` sends plain text despite a bot default.
+- `send_photo()` by URL, `notify=` on send/edit, `add_chat_members()` restored
+  (MAX withdrew the removal notice), `create_webapp_deep_link()`, `escape_html()`.
+- WebApp sessions (`WebAppSessionManager`, `WebAppMiddleware(sessions=...)`,
+  `MaxSession` in `examples/webapp/max-bridge.js`): the page sends `initData`
+  once and then works with a key that lives for minutes and renews itself while
+  the mini-app is open. A leaked `initData` or key is useful for minutes instead
+  of a day, a replayed key closes the session, event streams are opened with
+  single-use tickets so nothing reusable reaches a URL, and
+  `revoke_user()` closes a blocked user's open mini-apps at once.
+- AI: per-user limits (`AIUsageLimiter`), persistent history
+  (`SQLiteHistoryStore`), typing indicator, token usage and safe diagnostics.
+
+**Migration notes**
+
+- A callable passed as a filter is now *called*. If you passed one by mistake,
+  the handler will start (correctly) rejecting events.
+- Handlers may name their first parameter freely; `data` is always passed when
+  declared; `bot` is injected by name.
+- `RateLimitConfig.retry_after_max` (default 120 s): a 429 asking for a longer
+  wait is raised as `RetryAfter` instead of blocking the handler.
+- An SSE stream opened with `initData` now closes when that `initData` expires
+  (`auth_date + max_age`) after sending an `auth_expired` event. A page that keeps
+  a stream open for longer must reconnect with a fresh credential — or use
+  sessions, where `MaxSession.events()` does it by itself.
+- WebApp `401` body: read `code` (`invalid_signature` / `expired` / `malformed`)
+  instead of parsing the `error` text.
+- `create_deep_link()` raises `ValueError` for a payload over 128 characters
+  (MAX drops such a payload silently).
+- An over-long upload file name is trimmed to 200 characters (MAX limit since
+  November 2026), keeping the extension.
+- Webhook: a malformed body answers 400; an update the framework cannot parse is
+  acknowledged and skipped; a handler running longer than `ack_timeout` (25 s)
+  is acknowledged while it finishes in the background.
+- `edit_message(..., text=...)` preserves attachments (since 0.2.2-dev). Pass
+  explicit `keyboard=None` to remove a keyboard.
+- `get_messages(limit=...)` remains an alias for `count`; unsupported nonzero `offset`
+  and nonempty `types` raise `ValueError`. Use `from_time` / `to_time` in milliseconds.
+- Parent middleware wraps nested routers. A matching handler stops propagation even
+  when it returns `None`.
+- `ChatRegistry.sync()` no longer calls removed `GET /chats`; `bootstrap=True` is legacy-only.
+- Use `X-Max-Bot-Api-Secret`, and supply the same secret to `subscribe_webhook()` and
+  your webhook handler.
+
+Verification (2026-11-11): **1220 passed, 6 skipped** on Python 3.12.3 and on
+Python 3.9.25 (the six skips need optional Pillow). The suite includes the Node
+checks of the page-side code (`tests/test_max_bridge.js`, `tests/test_max_session.js`);
+the demo pages were also driven in a real headless browser. Paid live tests are
+excluded with `--ignore=tests/live`. Not verified against a live MAX client in
+this release: contact signatures, the restored `add_chat_members`,
+`notify=False`, and WebApp sessions inside the MAX client.
 
 ### What's new in v0.2.2
 
@@ -71,7 +178,7 @@ Async Python framework for building Max messenger bots, inspired by aiogram arch
 - 📝 **Formatting** — Markdown and HTML
 - 🔗 **Deep links** — `create_deep_link`, `parse_deep_link`, `StartCommand` filter
 - 🌍 **I18n** — JSON-based translations, auto locale from `user_locale`
-- 📋 **Bot Commands** — `set_my_commands()`, `set_bot_info()`
+- 📋 **Bot Commands** — `set_my_commands()`; runtime version: `bot.framework_version`
 - 🗑️ **Message Management** — delete, pin, edit
 - 🌐 **Webhook** — aiohttp, FastAPI, Litestar
 - 📡 **Polling** — long-polling with exponential backoff
@@ -194,7 +301,7 @@ data = validate_init_data(raw_init_data, bot_token)  # -> WebAppInitData (HMAC-S
 
 # Push events from the bot to a connected WebApp over SSE
 events = EventStreamManager()
-await events.publish(user_id, {"type": "bot_message", "text": "hi from the bot"})
+await events.publish(user_id, "bot_message", {"text": "hi from the bot"})
 
 # Protect your /api/* routes (static files stay public)
 app.middlewares.append(WebAppMiddleware(bot_token=bot.token))
@@ -312,7 +419,7 @@ user's client locale, the shared message follows the creator's.
 
 | Category | Methods |
 |----------|---------|
-| **Bot Info** | `get_me`, `get_me_from_chat`, `change_info`, `set_bot_info`, `set_my_commands` |
+| **Bot Info** | `get_me`, `get_me_from_chat`, `set_my_commands`, `framework_version` |
 | **Messages** | `send_message`, `edit_message`, `delete_message`, `get_message`, `get_messages`, `pin_message`, `delete_pin_message`, `get_pin_message` |
 | **Media** | `send_photo`, `send_video`, `send_audio`, `send_document`, `send_media`, `download_file`, `download_file_bytes`, `get_upload_url`, `get_video` |
 | **Callbacks** | `send_callback`, `send_action` |
@@ -383,7 +490,8 @@ python -m pytest tests/ -v
 | `methods_bot.py` | Methods API demo |
 | `demo_bot.py` | Full-featured demo (FSM, media, i18n, deep links, SQLAlchemy) |
 | `run_bot.py` | Minimal launcher |
-| `webapp_bot.py` | WebApp REST+SSE backend — `examples/webapp/*.html` frontends |
+| `webapp_bot.py` | WebApp REST+SSE backend with sessions — `examples/webapp/*.html` frontends |
+| `live_checks.py` | `/check_*` commands for manual acceptance in a real MAX client (contact signature, markup, `notify=False`, callbacks, media round trip); standalone or `LIVE_CHECKS=1` in `webapp_bot.py` |
 | `poll_bot.py` | Polls & quizzes — `/poll` command, bot-driven polls, priv/anon/pub |
 | `registry_bot.py` | ChatRegistry — `/chats` from local registry, `/sync`, backlog policies |
 
