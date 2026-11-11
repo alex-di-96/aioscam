@@ -5,7 +5,7 @@ Rate Limiter for Max API
 import asyncio
 import logging
 import time
-from typing import Callable, Awaitable, TypeVar, Any
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 from aioscam.limiter.config import RateLimitConfig
 from aioscam.exceptions import RetryAfter
@@ -34,13 +34,15 @@ class RateLimiter:
         await limiter.stop()
     """
 
-    def __init__(self, config: RateLimitConfig = RateLimitConfig()):
+    def __init__(self, config: Optional[RateLimitConfig] = None):
+        # A fresh config per limiter: a shared default instance would let one
+        # bot's tuning leak into every other limiter in the process.
+        config = config or RateLimitConfig()
         self.config = config
         self._tokens = float(config.burst)
         self._last_refill = time.monotonic()
         self._lock = asyncio.Lock()
         self._running = False
-        self._task: asyncio.Task | None = None
 
     async def start(self) -> None:
         """Start the rate limiter"""
@@ -119,9 +121,19 @@ class RateLimiter:
 
                 retries += 1
                 # Use retry_after from API if available, otherwise exponential backoff
-                delay = getattr(e, "retry_after", None) or backoff
-                # Cap the delay
-                delay = min(delay, self.config.backoff_max)
+                delay = e.retry_after if e.retry_after is not None else backoff
+                # backoff_max caps our own backoff, never the server's minimum wait.
+                delay = max(0.0, delay)
+
+                # Never retry earlier than the server asked — but do not sleep
+                # through an excessive wait either: hand it to the caller.
+                limit = self.config.retry_after_max
+                if limit is not None and delay > limit:
+                    logger.error(
+                        f"RateLimiter: 429 asks to wait {delay:.0f}s, more than "
+                        f"retry_after_max={limit:.0f}s — giving up"
+                    )
+                    raise
 
                 logger.warning(
                     f"RateLimiter: 429 received, retry {retries}/{self.config.max_retries}, "

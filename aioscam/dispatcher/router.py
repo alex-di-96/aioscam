@@ -13,6 +13,7 @@ from aioscam.middleware.base import BaseMiddleware
 from aioscam.middleware.manager import MiddlewareManager
 
 logger = logging.getLogger(__name__)
+_UNHANDLED = object()
 
 
 class Router:
@@ -50,11 +51,13 @@ class Router:
             ValueError: If circular inclusion detected
         """
         # Check for circular inclusion
-        if self._is_child_of(router):
+        if router is self or self._is_child_of(router):
             raise ValueError(
                 f"Circular router inclusion detected: "
                 f"cannot include {router.name} into {self.name}"
             )
+        if router._parent is not None:
+            raise ValueError(f"Router {router.name} is already attached to {router._parent.name}")
         
         router._parent = self
         self._children.append(router)
@@ -191,6 +194,10 @@ class Router:
 
     # ==================== Chat Event Handlers ====================
 
+    def bot_admin_permissions_changed(self, *filters: BaseFilter) -> Callable:
+        """Handle changes to bot admin rights (subscribe via webhook, not polling)."""
+        return self.on_event("bot_admin_permissions_changed", *filters)
+
     def message_chat_created(self, *filters: BaseFilter) -> Callable:
         """Handle message_chat_created event."""
         def decorator(func: Callable) -> Callable:
@@ -270,6 +277,18 @@ class Router:
             return func
         return decorator
 
+    def comment_created(self, *filters: BaseFilter) -> Callable:
+        """Handle a new channel comment (event.message.recipient.post_id is its post)."""
+        return self.on_event("comment_created", *filters)
+
+    def comment_edited(self, *filters: BaseFilter) -> Callable:
+        """Handle an edited channel comment."""
+        return self.on_event("comment_edited", *filters)
+
+    def comment_removed(self, *filters: BaseFilter) -> Callable:
+        """Handle a removed channel comment."""
+        return self.on_event("comment_removed", *filters)
+
     # ==================== Callback Handlers ====================
     
     def callback_query(self, *filters: BaseFilter) -> Callable:
@@ -321,86 +340,39 @@ class Router:
     # ==================== Event Processing ====================
     
     async def process_message(self, event, data: Optional[Dict] = None) -> Any:
-        """
-        Process message event
-        
-        Args:
-            event: Event object
-            data: Filter data
-        
-        Returns:
-            Handler result
-        """
-        for handler in self._message_handlers:
-            check_result = await handler.check(event)
-            if check_result is not None:
-                # Merge with provided data
-                merged_data = {**(data or {}), **check_result}
-                return await self._middleware_manager.execute(
-                    event,
-                    lambda e: handler.handle(e, merged_data)
-                )
-        
-        # Try children routers
-        for child in self._children:
-            result = await child.process_message(event, data)
-            if result is not None:
-                return result
-        
-        return None
+        """Process a message; the first matching handler wins, including a None result."""
+        result = await self._propagate("message_created", event, data)
+        return None if result is _UNHANDLED else result
     
     async def process_callback(self, event, data: Optional[Dict] = None) -> Any:
-        """
-        Process callback event
-        
-        Args:
-            event: Event object
-            data: Filter data
-        
-        Returns:
-            Handler result
-        """
-        for handler in self._callback_handlers:
-            check_result = await handler.check(event)
-            if check_result is not None:
-                merged_data = {**(data or {}), **check_result}
-                return await self._middleware_manager.execute(
-                    event,
-                    lambda e: handler.handle(e, merged_data)
-                )
-        
-        for child in self._children:
-            result = await child.process_callback(event, data)
-            if result is not None:
-                return result
-        
-        return None
+        """Process a callback through this router and its children."""
+        result = await self._propagate("message_callback", event, data)
+        return None if result is _UNHANDLED else result
     
     async def process_event(self, event_type: str, event, data: Optional[Dict] = None) -> Any:
-        """
-        Process generic event
-        
-        Args:
-            event_type: Event type
-            event: Event object
-            data: Filter data
-        
-        Returns:
-            Handler result
-        """
-        handlers = self._event_handlers.get(event_type, [])
-        for handler in handlers:
-            check_result = await handler.check(event)
-            if check_result is not None:
-                merged_data = {**(data or {}), **check_result}
-                return await self._middleware_manager.execute(
-                    event,
-                    lambda e: handler.handle(e, merged_data)
-                )
-        
-        for child in self._children:
-            result = await child.process_event(event_type, event, data)
-            if result is not None:
-                return result
-        
-        return None
+        """Process a generic event through this router and its children."""
+        result = await self._propagate(event_type, event, data)
+        return None if result is _UNHANDLED else result
+
+    async def _propagate(self, event_type: str, event, data: Optional[Dict]) -> Any:
+        """Preserve match status internally and wrap descendants in parent middleware."""
+        async def dispatch(current_event):
+            if event_type == "message_created":
+                handlers = self._message_handlers
+            elif event_type == "message_callback":
+                handlers = self._callback_handlers
+            else:
+                handlers = self._event_handlers.get(event_type, [])
+            for handler in handlers:
+                check_result = await handler.check(current_event)
+                if check_result is not None:
+                    merged_data = {**(data or {}), **check_result}
+                    return await handler.handle(current_event, merged_data)
+
+            for child in self._children:
+                result = await child._propagate(event_type, current_event, data)
+                if result is not _UNHANDLED:
+                    return result
+            return _UNHANDLED
+
+        return await self._middleware_manager.execute(event, dispatch)

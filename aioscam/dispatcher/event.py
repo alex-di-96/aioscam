@@ -237,9 +237,23 @@ class EventContext:
 
         return None
 
+    @property
+    def mid(self) -> Optional[str]:
+        """ID (``mid``) of the event's message, when the event carries one."""
+        msg = self.message
+        if msg is None:
+            return None
+        if isinstance(msg, dict):
+            return (msg.get('body') or {}).get('mid')
+        return getattr(getattr(msg, 'body', None), 'mid', None)
+
     async def answer(self, text: str, autosplit: bool = False, **kwargs: Any) -> Any:
         """
         Answer to event message.
+
+        The message goes to the chat the event came from. Events without an
+        author (a channel post has no sender) are answered by chat alone;
+        events without a chat (some user-level events) by user alone.
 
         Args:
             text: Message text
@@ -255,8 +269,8 @@ class EventContext:
         user_id = self.user_id
         chat_id = self.chat_id
 
-        if not user_id or not chat_id:
-            raise ValueError(f"Cannot determine chat/user ID: chat_id={chat_id}, user_id={user_id}")
+        if user_id is None and chat_id is None:
+            raise ValueError("Cannot determine where to answer: the event has neither chat_id nor user_id")
 
         return await self.bot.send_message(
             chat_id=chat_id,
@@ -266,10 +280,49 @@ class EventContext:
             **kwargs
         )
 
+    async def reply(self, text: str, **kwargs: Any) -> Any:
+        """Like :meth:`answer`, but as a reply to the event's message."""
+        mid = self.mid
+        if mid and "reply_to_mid" not in kwargs:
+            kwargs["reply_to_mid"] = mid
+        return await self.answer(text, **kwargs)
+
+    async def answer_callback(
+        self,
+        notification: Optional[str] = None,
+        message: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Answer the button press of this callback event.
+
+        Every callback must be answered, otherwise the button keeps showing a
+        loading spinner. With no arguments the spinner is simply dismissed.
+
+        Args:
+            notification: One-time popup text for the user who pressed
+            message: New text (or message body dict) for the message that
+                     carries the keyboard
+            **kwargs: Forwarded to bot.send_callback() (format, keyboard, ...)
+
+        Returns:
+            API response, or None when the event is not a callback
+        """
+        callback_id = self.callback_id
+        if not callback_id:
+            return None
+        return await self.bot.send_callback(
+            callback_id=callback_id,
+            notification=notification,
+            message=message,
+            **kwargs,
+        )
+
     async def answer_and_hide_keyboard(
         self,
         text: Optional[str] = None,
         keyboard: Optional[Any] = None,
+        format: Optional[str] = None,
     ) -> Any:
         """
         Answer callback and hide keyboard (one_time_keyboard behavior)
@@ -280,6 +333,8 @@ class EventContext:
         Args:
             text: New text (keeps original if None)
             keyboard: New keyboard (None = remove keyboard)
+            format: Format of ``text`` ("markdown" / "html" / "none");
+                    defaults to the bot's parse_mode
 
         Returns:
             Edit result
@@ -312,9 +367,10 @@ class EventContext:
             message_id=message_id,
             text=text,
             keyboard=keyboard,
+            **({"format": format} if format is not None else {}),
         )
 
-    async def hide_keyboard(self, text: Optional[str] = None) -> Any:
+    async def hide_keyboard(self, text: Optional[str] = None, format: Optional[str] = None) -> Any:
         """
         Hide inline keyboard from message (one_time_keyboard behavior)
 
@@ -322,8 +378,9 @@ class EventContext:
 
         Args:
             text: New text (keeps original if None)
+            format: Format of ``text``; defaults to the bot's parse_mode
 
         Returns:
             Edit result
         """
-        return await self.answer_and_hide_keyboard(text=text, keyboard=None)
+        return await self.answer_and_hide_keyboard(text=text, keyboard=None, format=format)

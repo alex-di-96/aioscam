@@ -500,7 +500,7 @@ class TestTextFormatting:
 
     def test_mention(self):
         """Test mention formatting"""
-        assert TextFormat.mention("User", 123) == "[User](user://123)"
+        assert TextFormat.mention("User", 123) == "[User](max://user/123)"  # official MAX scheme
 
 
 class TestDeepLinking:

@@ -4,10 +4,9 @@ edit_message truncate, _ensure_branding, _remove_branding.
 """
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, call
+from unittest.mock import AsyncMock, MagicMock
 from aioscam import Bot
 from aioscam.bot.bot import MAX_TEXT_LENGTH
-from aioscam.exceptions import ApiError
 
 
 @pytest.fixture
@@ -175,119 +174,59 @@ class TestSendCallback:
         assert body.get("notification") == "Popup!"
 
 
-# ─── _ensure_branding ────────────────────────────────────────────────────────
+# ─── profile API compatibility ────────────────────────────────────────────
 
-class TestEnsureBranding:
+class TestProfileCompatibility:
+
+    def test_branding_disabled_by_default_and_version_is_local(self, bot):
+        from aioscam import __version__
+        bot._client.request = AsyncMock()
+        assert bot.auto_brand is False
+        assert bot.framework_version == __version__
+        bot._client.request.assert_not_called()
+
+    def test_explicit_legacy_branding_warns_and_stays_disabled(self):
+        with pytest.warns(DeprecationWarning, match="auto_brand"):
+            legacy = Bot(token="test_token", auto_brand=True)
+        assert legacy.auto_brand is False
 
     @pytest.mark.asyncio
-    async def test_adds_tag_when_absent(self, bot):
-        from aioscam import __version__
-        bot.get_me = AsyncMock(return_value={"description": "My cool bot"})
-        bot.set_bot_info = AsyncMock(return_value={})
-
-        result = await bot._ensure_branding()
-
-        assert result is True
-        call_args = bot.set_bot_info.call_args
-        desc = call_args.kwargs.get("description", "")
-        assert f"[Powered by AioScam v{__version__}]" in desc
-
-    @pytest.mark.asyncio
-    async def test_skips_when_already_branded(self, bot):
-        from aioscam import __version__
-        tag = f"[Powered by AioScam v{__version__}]"
-        bot.get_me = AsyncMock(return_value={"description": f"My bot\n\n{tag}"})
-        bot.set_bot_info = AsyncMock(return_value={})
-
-        result = await bot._ensure_branding()
-
-        assert result is False
+    @pytest.mark.parametrize("force", [False, True])
+    async def test_legacy_branding_never_reads_or_writes_profile(self, bot, force):
+        bot.get_me = AsyncMock()
+        bot.set_bot_info = AsyncMock()
+        bot._client.request = AsyncMock()
+        assert await bot._ensure_branding(force=force) is False
+        assert await bot._remove_branding() is False
+        bot.get_me.assert_not_called()
         bot.set_bot_info.assert_not_called()
+        bot._client.request.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_replaces_old_version_tag(self, bot):
-        from aioscam import __version__
-        bot.get_me = AsyncMock(return_value={
-            "description": "My bot\n\n[Powered by AioScam v0.0.1]"
-        })
-        bot.set_bot_info = AsyncMock(return_value={})
-        bot._me = None
-
-        result = await bot._ensure_branding()
-
-        assert result is True
-        call_args = bot.set_bot_info.call_args
-        new_desc = call_args.kwargs.get("description", "")
-        assert "v0.0.1" not in new_desc
-        assert f"v{__version__}" in new_desc
+    @pytest.mark.parametrize("changes", [
+        {"name": "New"}, {"description": "New"}, {"username": "new_bot"},
+        {"name": ""}, {"description": ""}, {"username": ""},
+        {"name": "New", "description": "New", "username": "new_bot"},
+    ])
+    async def test_profile_mutation_fails_locally_with_migration_hint(self, bot, changes):
+        from aioscam.exceptions import RemovedMethodError
+        bot._client.request = AsyncMock()
+        bot.get_me = AsyncMock()
+        with pytest.raises(RemovedMethodError, match="MAX for partners"):
+            await bot.set_bot_info(**changes)
+        bot._client.request.assert_not_called()
+        bot.get_me.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_empty_description(self, bot):
-        from aioscam import __version__
-        bot.get_me = AsyncMock(return_value={"description": ""})
-        bot.set_bot_info = AsyncMock(return_value={})
-
-        result = await bot._ensure_branding()
-
-        assert result is True
-        call_args = bot.set_bot_info.call_args
-        new_desc = call_args.kwargs.get("description", "")
-        assert new_desc == f"[Powered by AioScam v{__version__}]"
-
-    @pytest.mark.asyncio
-    async def test_force_updates_even_if_current(self, bot):
-        from aioscam import __version__
-        tag = f"[Powered by AioScam v{__version__}]"
-        bot.get_me = AsyncMock(return_value={"description": f"My bot\n\n{tag}"})
-        bot.set_bot_info = AsyncMock(return_value={})
-
-        result = await bot._ensure_branding(force=True)
-
-        assert result is True
-        bot.set_bot_info.assert_called_once()
-
-
-# ─── _remove_branding ────────────────────────────────────────────────────────
-
-class TestRemoveBranding:
-
-    @pytest.mark.asyncio
-    async def test_removes_existing_tag(self, bot):
-        bot.get_me = AsyncMock(return_value={
-            "description": "My bot\n\n[Powered by AioScam v0.1.5]"
-        })
-        bot.set_bot_info = AsyncMock(return_value={})
-
-        result = await bot._remove_branding()
-
-        assert result is True
-        call_args = bot.set_bot_info.call_args
-        new_desc = call_args.kwargs.get("description", "")
-        assert "[Powered by AioScam" not in new_desc
-        assert "My bot" in new_desc
-
-    @pytest.mark.asyncio
-    async def test_returns_false_when_no_tag(self, bot):
-        bot.get_me = AsyncMock(return_value={"description": "Clean description"})
-        bot.set_bot_info = AsyncMock(return_value={})
-
-        result = await bot._remove_branding()
-
-        assert result is False
-        bot.set_bot_info.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_cleans_trailing_newlines(self, bot):
-        bot.get_me = AsyncMock(return_value={
-            "description": "My bot\n\n[Powered by AioScam v0.1.0]\n\n"
-        })
-        bot.set_bot_info = AsyncMock(return_value={})
-
-        await bot._remove_branding()
-
-        call_args = bot.set_bot_info.call_args
-        new_desc = call_args.kwargs.get("description", "")
-        assert not new_desc.endswith("\n")
+    @pytest.mark.parametrize("kwargs", [{}, {"name": None, "description": None, "username": None}])
+    async def test_read_only_compatibility_uses_get_me(self, bot, kwargs):
+        from aioscam.client.response import Response
+        from aioscam.enums import HttpMethod
+        bot._client.request = AsyncMock(return_value=Response(ok=True, result={"description": "Static"}))
+        assert await bot.set_bot_info(**kwargs) == {"description": "Static"}
+        assert bot._client.request.call_count == 1
+        assert bot._client.request.call_args.args[0] == "/me"
+        assert bot._client.request.call_args.kwargs["method"] == HttpMethod.GET
 
 
 # ─── _send_telemetry ─────────────────────────────────────────────────────────

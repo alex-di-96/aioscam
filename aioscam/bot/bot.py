@@ -2,31 +2,63 @@
 Bot class for interacting with Max API
 """
 
+import asyncio
+import inspect
 import os
+import re
 import ssl
 import warnings
-from typing import Any, Dict, List, Optional, Union
+from collections import OrderedDict
+from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from urllib.parse import quote
 
 import aiohttp
 
 from aioscam.client import AioScamClient
-from aioscam.client.response import Response
 from aioscam.limiter import RateLimitConfig
 from aioscam.methods.base import BaseMethod
 from aioscam.methods import GetMe, SendMessage, GetUpdates, SendCallback
 from aioscam.enums import (
     ApiPath,
     ChatAdminPermission,
-    ChatPermission,
-    ChatType,
     HttpMethod,
     ParseMode,
     SenderAction,
 )
-from aioscam.exceptions import BotTokenError
+from aioscam.exceptions import ApiError, BotTokenError, RemovedMethodError
 from aioscam.types.command import BotCommand
+from aioscam.types.chats import ChatMembersPage
+from aioscam.utils.formatting import resolve_format
 
 MAX_TEXT_LENGTH = 4000
+_UNSET = object()
+
+# POST /subscriptions: pattern of the shared secret, per the MAX documentation.
+_WEBHOOK_SECRET = re.compile(r"[a-zA-Z0-9_-]{5,256}")
+# How many answered callback ids a bot remembers (see Bot.callback_answered).
+_ANSWERED_CALLBACKS_LIMIT = 2048
+# Delays between attempts to send a message whose attachment MAX is still
+# processing ("attachment.not.ready"): 5 attempts over roughly 9 seconds.
+_ATTACHMENT_RETRY_DELAYS = (1.0, 2.0, 3.0, 3.0)
+
+
+def _seg(value: Any) -> str:
+    """
+    Encode one URL path segment.
+
+    Chat ids, user ids and link names are interpolated into request paths. A
+    value containing "/", "?" or "#" (a public link name, or an id that came
+    from user input) must not be able to change which endpoint is called.
+    """
+    return quote(str(value), safe="")
+
+
+def _is_attachment_not_ready(exc: BaseException) -> bool:
+    """True for the transient MAX error about an attachment still being processed."""
+    if getattr(exc, "code", None) == "attachment.not.ready":
+        return True
+    text = str(exc).lower()
+    return "not.ready" in text or "not.processed" in text
 
 
 class Bot:
@@ -50,7 +82,7 @@ class Bot:
         parse_mode: Optional[ParseMode] = None,
         client: Optional[AioScamClient] = None,
         rate_limit: Optional[RateLimitConfig] = None,
-        auto_brand: bool = True,
+        auto_brand: bool = False,
         auto_telemetry: bool = True,
         ssl_context: Optional["ssl.SSLContext"] = None,
     ):
@@ -64,7 +96,8 @@ class Bot:
             parse_mode: Default parse mode for messages
             client: Custom AioScamClient instance
             rate_limit: Rate limiter configuration (ignored if client is provided)
-            auto_brand: Append "[Powered by AioScam vX.Y.Z]" to bot description
+            auto_brand: Deprecated compatibility option. MAX profile editing is
+                        managed in MAX for partners; no profile request is sent.
                         on startup. Pass False to opt out.
             auto_telemetry: Send a fire-and-forget anonymous usage ping
                             (version + bot_id) to the AioScam telemetry endpoint
@@ -79,7 +112,15 @@ class Bot:
             raise BotTokenError("Bot token is not provided")
 
         self.parse_mode = parse_mode
-        self.auto_brand = auto_brand
+        if auto_brand:
+            warnings.warn(
+                "auto_brand is no longer supported by MAX Bot API and is ignored; "
+                "edit the bot profile in MAX for partners. Use framework_version "
+                "for the installed AioScam version.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self.auto_brand = False
         self.auto_telemetry = auto_telemetry
         self._client = client or AioScamClient(
             token=self.token,
@@ -89,7 +130,17 @@ class Bot:
             ssl_context=ssl_context,
         )
         self._me: Optional[Dict[str, Any]] = None
-    
+        # Ids of callbacks this bot already answered, newest last. Lets
+        # CallbackAnswerMiddleware tell whether a handler forgot to answer.
+        self._answered_callbacks: "OrderedDict[str, None]" = OrderedDict()
+
+    @property
+    def framework_version(self) -> str:
+        """Installed AioScam version, independent of the static MAX profile."""
+        from aioscam import __version__
+
+        return __version__
+
     @property
     def client(self) -> AioScamClient:
         """Get underlying HTTP client"""
@@ -119,14 +170,18 @@ class Bot:
     
     # ==================== Bot Info ====================
     
-    async def get_me(self) -> Dict[str, Any]:
+    async def get_me(self, refresh: bool = False) -> Dict[str, Any]:
         """
         Get bot information
+
+        The result is cached for the lifetime of the bot. The cache is dropped
+        automatically by set_my_commands(); pass ``refresh=True`` to re-read
+        the profile after it was edited elsewhere (e.g. in MAX for partners).
 
         Returns:
             Dict with bot info
         """
-        if self._me is None:
+        if self._me is None or refresh:
             self._me = await self.execute(GetMe())
 
         return self._me
@@ -144,7 +199,7 @@ class Bot:
             Dict with bot info in chat
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}/members/me",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}/members/me",
             method=HttpMethod.GET,
         )
         return response.result
@@ -162,6 +217,8 @@ class Bot:
         format: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
         autosplit: bool = False,
+        disable_link_preview: Optional[bool] = None,
+        notify: Optional[bool] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         """
@@ -173,11 +230,19 @@ class Bot:
             user_id: User ID for private message
             reply_to_mid: Message ID to reply to
             keyboard: Inline keyboard (will be added to attachments)
-            format: Text format — "markdown" or "html" (per official SDK)
+            format: Text format — "markdown" or "html" (per official SDK);
+                    "none" (ParseMode.NONE) forces plain text even when the
+                    bot has a default parse_mode — use it for text that
+                    contains user-supplied content
             attachments: Extra attachment dicts (e.g. from process_input_media)
             autosplit: If True, split messages longer than 4000 chars into multiple
                        parts and place keyboard/attachments on the last part only.
                        If False (default), send text as-is (API may reject if >4000).
+            notify: ``False`` asks MAX not to show a push notification. It is
+                    best-effort (docs, November 2026): honoured in dialogs
+                    and groups on desktop and iOS; on Android in groups only
+                    while the app is in the background; ignored by the web
+                    client. Channels cannot be silenced — leave it unset there.
             **kwargs: Additional parameters
 
         Returns:
@@ -186,6 +251,7 @@ class Bot:
         # inline_keyboard= is an alias for keyboard=
         if inline_keyboard is not None and keyboard is None:
             keyboard = inline_keyboard
+
 
         # Normalize keyboard model to dict (InlineKeyboard/Keyboard have to_dict())
         if keyboard is not None and hasattr(keyboard, "to_dict"):
@@ -207,9 +273,15 @@ class Bot:
                     format=format,
                     attachments=attachments if is_last else None,
                     autosplit=False,  # chunks are already within limit
+                    disable_link_preview=disable_link_preview,
+                    notify=notify,  # silence applies to every part
                     **(kwargs if is_last else {}),
                 )
             return result
+
+        # notify is a body field; route it through the generic request path.
+        if notify is not None:
+            kwargs["notify"] = notify
 
         # Use method object when no extra kwargs and no attachments
         if not kwargs and not attachments:
@@ -221,6 +293,7 @@ class Bot:
                 reply_to_mid=reply_to_mid,
                 keyboard=keyboard,
                 format=format,
+                disable_link_preview=disable_link_preview,
             ))
 
         # Fallback to direct request for extra kwargs
@@ -229,12 +302,14 @@ class Bot:
             params["chat_id"] = int(chat_id)
         if user_id is not None:
             params["user_id"] = user_id
+        if disable_link_preview is not None:
+            params["disable_link_preview"] = disable_link_preview
 
         body: Dict[str, Any] = {"text": text, "attachments": []}
-        if format:
-            body["format"] = format
-        elif self.parse_mode:
-            body["format"] = self.parse_mode.value
+        # format="none" (ParseMode.NONE) sends plain text despite a bot default.
+        message_format = resolve_format(format, self.parse_mode)
+        if message_format:
+            body["format"] = message_format
 
         if keyboard:
             if keyboard.get("type") == "inline_keyboard":
@@ -336,11 +411,16 @@ class Bot:
         text: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
         format: Optional[str] = None,
-        keyboard: Optional[Dict[str, Any]] = None,
+        keyboard: Any = _UNSET,
+        notify: Optional[bool] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         """
         Edit message (matches official Python SDK: message_id in query params)
+
+        MAX edits messages with an inline keyboard at any age; other messages
+        in a dialog with the bot only within 7 days of sending; in groups and
+        channels any message at any age.
 
         Args:
             message_id: Message ID
@@ -348,7 +428,8 @@ class Bot:
             text: New text
             attachments: List of attachments
             format: Message format
-            keyboard: New keyboard
+            keyboard: New keyboard; omit to preserve attachments, pass None to remove them.
+            notify: See send_message(); best-effort and platform-dependent.
             **kwargs: Additional parameters
 
         Returns:
@@ -359,33 +440,37 @@ class Bot:
         if chat_id is not None:
             params["chat_id"] = chat_id
 
-        body: Dict[str, Any] = {"attachments": []}
+        body: Dict[str, Any] = {}
 
-        if text:
+        if text is not None:
             if len(text) > MAX_TEXT_LENGTH:
                 text = text[:MAX_TEXT_LENGTH - 1] + "…"
             body["text"] = text
 
-        if attachments:
-            body["attachments"] = attachments
+        if attachments is not None:
+            body["attachments"] = list(attachments)
 
-        if format:
-            body["format"] = format
-        elif self.parse_mode:
-            body["format"] = self.parse_mode.value
+        message_format = resolve_format(format, self.parse_mode)
+        if message_format:
+            body["format"] = message_format
 
-        # keyboard=None means "remove keyboard" (send empty inline_keyboard)
-        # keyboard={} means "keep existing"
-        # keyboard=dict means "set new keyboard"
-        if keyboard is not None:
+        # An explicit empty attachments array removes attachments; an omitted
+        # field preserves them. Keep the explicit keyboard=None removal API.
+        if keyboard is None:
+            body.setdefault("attachments", [])
+        elif keyboard is not _UNSET and keyboard:
+            if hasattr(keyboard, "to_dict"):
+                keyboard = keyboard.to_dict()
             if keyboard.get("type") == "inline_keyboard":
-                body["attachments"].append(keyboard)
+                body.setdefault("attachments", []).append(keyboard)
             else:
-                body["attachments"].append({
+                body.setdefault("attachments", []).append({
                     "type": "inline_keyboard",
                     "payload": keyboard
                 })
 
+        if notify is not None:
+            body["notify"] = notify
         body.update(kwargs)
 
         response = await self._client.request(
@@ -432,49 +517,133 @@ class Bot:
             Message data
         """
         response = await self._client.request(
-            ApiPath.GET_MESSAGE.value,
+            f"{ApiPath.GET_MESSAGE.value}/{quote(message_id, safe='')}",
             method=HttpMethod.GET,
-            params={
-                "message_id": message_id,
-            },
         )
         return response.result
     
     async def get_messages(
         self,
-        chat_id: Union[int, str],
+        chat_id: Optional[Union[int, str]] = None,
         limit: int = 100,
         offset: int = 0,
         types: Optional[List[str]] = None,
+        *,
+        count: Optional[int] = None,
+        message_ids: Optional[List[str]] = None,
+        from_time: Optional[int] = None,
+        to_time: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Get messages from chat
+        Get messages by chat or IDs using the official count/time parameters.
 
         Args:
             chat_id: Chat ID
             limit: Messages limit
-            offset: Offset
-            types: Message types filter
+            offset: Unsupported legacy argument; nonzero values raise ValueError.
+            types: Unsupported legacy argument; nonempty values raise ValueError.
+            count: Page size, 1–100; overrides the legacy limit alias.
+            message_ids: Fetch these message IDs (comma-separated on the wire).
+            from_time: Upper time bound in Unix milliseconds (API field "from").
+            to_time: Lower time bound in Unix milliseconds (API field "to").
 
         Returns:
             List of messages
         """
-        params: Dict[str, Any] = {
-            "chat_id": chat_id,
-            "limit": limit,
-            "offset": offset,
-        }
-
-        if types:
-            params["types"] = types
+        if offset or types:
+            raise ValueError("MAX GET /messages has no offset/types; use from_time/to_time and count")
+        if chat_id is None and not message_ids:
+            raise ValueError("Pass chat_id or message_ids")
+        page_size = limit if count is None else count
+        if not 1 <= page_size <= 100:
+            raise ValueError("count must be between 1 and 100")
+        params: Dict[str, Any] = {"count": page_size}
+        if chat_id is not None:
+            params["chat_id"] = chat_id
+        if message_ids:
+            params["message_ids"] = ",".join(message_ids)
+        if from_time is not None:
+            params["from"] = from_time
+        if to_time is not None:
+            params["to"] = to_time
 
         response = await self._client.request(
             ApiPath.GET_MESSAGES.value,
             method=HttpMethod.GET,
             params=params,
         )
-        return response.result or []
+        result = response.result
+        return result.get("messages", []) if isinstance(result, dict) else result or []
     
+    # ==================== Channel comments ====================
+
+    @staticmethod
+    def _comments_path(message_id: str) -> str:
+        return f"/messages/{quote(message_id, safe='')}/comments"
+
+    def _comment_body(self, text: str, format: Optional[str], reply_to_mid: Optional[str]) -> Dict[str, Any]:
+        if len(text) > MAX_TEXT_LENGTH:
+            raise ValueError(f"Comment text must not exceed {MAX_TEXT_LENGTH} characters")
+        body: Dict[str, Any] = {"text": text}
+        message_format = resolve_format(format, self.parse_mode)
+        if message_format:
+            body["format"] = message_format
+        if reply_to_mid is not None:
+            body["link"] = {"type": "reply", "mid": reply_to_mid}
+        return body
+
+    async def get_comments(
+        self, message_id: str, *, comment_ids: Optional[List[str]] = None,
+        before: Optional[int] = None, after: Optional[int] = None, count: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List comments on a channel post. Time bounds are Unix milliseconds."""
+        if not 1 <= count <= 100:
+            raise ValueError("count must be between 1 and 100")
+        params: Dict[str, Any] = {"count": count}
+        if comment_ids:
+            params["comment_ids"] = ",".join(comment_ids)
+        if before is not None:
+            params["before"] = before
+        if after is not None:
+            params["after"] = after
+        response = await self._client.request(self._comments_path(message_id), method=HttpMethod.GET, params=params)
+        return (response.result or {}).get("messages", [])
+
+    async def get_comment(self, message_id: str, comment_id: str) -> Dict[str, Any]:
+        """Get one comment by its parent post ID and comment ID."""
+        response = await self._client.request(
+            f"{self._comments_path(message_id)}/{quote(comment_id, safe='')}", method=HttpMethod.GET,
+        )
+        return response.result
+
+    async def send_comment(
+        self, message_id: str, text: str, *, format: Optional[str] = None, reply_to_mid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Publish a comment; requires read_all_messages/write and comments enabled."""
+        response = await self._client.request(
+            self._comments_path(message_id), method=HttpMethod.POST,
+            body=self._comment_body(text, format, reply_to_mid),
+        )
+        return response.result
+
+    async def edit_comment(
+        self, message_id: str, comment_id: str, text: str, *,
+        format: Optional[str] = None, reply_to_mid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Edit a comment, passing its ID in the comment_id query parameter."""
+        response = await self._client.request(
+            self._comments_path(message_id), method=HttpMethod.PUT, params={"comment_id": comment_id},
+            body=self._comment_body(text, format, reply_to_mid),
+        )
+        return response.result
+
+    async def delete_comment(self, message_id: str, comment_id: str) -> bool:
+        """Delete a comment; requires read_all_messages and delete admin permissions."""
+        response = await self._client.request(
+            self._comments_path(message_id), method=HttpMethod.DELETE, params={"comment_id": comment_id},
+        )
+        return response.ok
+
     # ==================== Pin/Unpin ====================
     
     async def pin_message(
@@ -502,7 +671,7 @@ class Bot:
             body["notify"] = notify
 
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.PIN_MESSAGE.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.PIN_MESSAGE.value}",
             method=HttpMethod.PUT,
             body=body,
         )
@@ -524,7 +693,7 @@ class Bot:
             True if unpinned
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.DELETE_PIN_MESSAGE.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.DELETE_PIN_MESSAGE.value}",
             method=HttpMethod.DELETE,
         )
         return response.ok
@@ -545,7 +714,7 @@ class Bot:
             Pinned message data or None
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.GET_PINNED_MESSAGE.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.GET_PINNED_MESSAGE.value}",
             method=HttpMethod.GET,
         )
         return response.result
@@ -558,10 +727,11 @@ class Bot:
     async def send_callback(
         self,
         callback_id: str,
-        message: Optional[str] = None,
+        message: Optional[Union[str, Dict[str, Any]]] = None,
         notification: Optional[str] = None,
         format: Optional[str] = None,
         keyboard: Optional[Any] = None,
+        disable_link_preview: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Send callback answer
@@ -581,14 +751,29 @@ class Bot:
         Returns:
             Callback response data
         """
-        return await self.execute(SendCallback(
+        result = await self.execute(SendCallback(
             callback_id=callback_id,
             message=message,
             notification=notification,
             format=format,
             keyboard=keyboard,
             parse_mode=self.parse_mode,
+            disable_link_preview=disable_link_preview,
         ))
+        self._mark_callback_answered(callback_id)
+        return result
+
+    def _mark_callback_answered(self, callback_id: Optional[str]) -> None:
+        if not callback_id:
+            return
+        self._answered_callbacks[callback_id] = None
+        self._answered_callbacks.move_to_end(callback_id)
+        while len(self._answered_callbacks) > _ANSWERED_CALLBACKS_LIMIT:
+            self._answered_callbacks.popitem(last=False)
+
+    def callback_answered(self, callback_id: Optional[str]) -> bool:
+        """Whether send_callback() already succeeded for this callback id."""
+        return bool(callback_id) and callback_id in self._answered_callbacks
     
     # ==================== Actions ====================
     
@@ -609,7 +794,7 @@ class Bot:
         """
         # Path: /chats/{chat_id}/actions  (official Max SDK pattern)
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.ACTIONS.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.ACTIONS.value}",
             body={"action": action.value},
         )
         return response.result
@@ -617,31 +802,11 @@ class Bot:
     # ==================== Chats ====================
     
     async def get_chats(self) -> List[Dict[str, Any]]:
-        """
-        Get all chats where bot participates
-
-        .. deprecated:: 0.2.2
-            ``GET /chats`` was removed from Max API in June 2026 and the server
-            now rejects it. Accumulate chat_ids yourself from ``bot_added`` /
-            ``bot_started`` events (and drop them on ``bot_removed``).
-
-        Returns:
-            List of chats
-        """
-        warnings.warn(
-            "Bot.get_chats() calls GET /chats, which Max API removed in June 2026. "
-            "Track chat_ids from bot_added/bot_started events instead.",
-            DeprecationWarning,
-            stacklevel=2,
+        """Removed upstream in June 2026. Use ChatRegistry populated by events."""
+        raise RemovedMethodError(
+            "GET /chats was removed from MAX API in June 2026",
+            hint="use ChatRegistry and subscribe to bot_added/bot_started/bot_removed events",
         )
-        response = await self._client.request(
-            ApiPath.GET_CHATS.value,
-            method=HttpMethod.GET,
-        )
-        result = response.result
-        if isinstance(result, dict):
-            return result.get("chats", [])
-        return result or []
     
     async def get_chat_by_id(
         self,
@@ -659,7 +824,7 @@ class Bot:
             Chat data
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHAT_BY_ID.value}/{id}",
+            f"{ApiPath.GET_CHAT_BY_ID.value}/{_seg(id)}",
             method=HttpMethod.GET,
         )
         return response.result
@@ -682,7 +847,7 @@ class Bot:
         """
         chat_link = link.rstrip("/").rsplit("/", 1)[-1].lstrip("@")
         response = await self._client.request(
-            f"{ApiPath.GET_CHAT_BY_LINK.value}/{chat_link}",
+            f"{ApiPath.GET_CHAT_BY_LINK.value}/{_seg(chat_link)}",
             method=HttpMethod.GET,
         )
         return response.result
@@ -693,6 +858,7 @@ class Bot:
         title: Optional[str] = None,
         description: Optional[str] = None,
         avatar: Optional[str] = None,
+        icon: Optional[Any] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         """
@@ -704,7 +870,8 @@ class Bot:
             chat_id: Chat ID
             title: New title
             description: New description
-            avatar: Avatar file path or URL
+            avatar: Legacy alias for icon (file path or URL).
+            icon: Image payload dict, URL, local path, InputMedia or InputMediaBuffer.
             **kwargs: Additional parameters
 
         Returns:
@@ -715,21 +882,40 @@ class Bot:
         if title:
             body["title"] = title
 
-        if description:
+        if description is not None:
             body["description"] = description
 
-        if avatar:
-            body["avatar"] = avatar
+        if avatar is not None and icon is not None:
+            raise ValueError("Pass icon or its legacy avatar alias, not both")
+        image = icon if icon is not None else avatar
+        if image is not None:
+            body["icon"] = await self._chat_icon(image)
 
         body.update(kwargs)
 
         response = await self._client.request(
-            f"{ApiPath.EDIT_CHAT.value}/{chat_id}",
+            f"{ApiPath.EDIT_CHAT.value}/{_seg(chat_id)}",
             method=HttpMethod.PATCH,
             body=body,
         )
         return response.result
     
+    async def _chat_icon(self, image: Any) -> Dict[str, Any]:
+        from aioscam.types.attachment import InputMedia, InputMediaBuffer
+        from aioscam.enums.upload import UploadType
+        from aioscam.utils.media import process_input_media
+
+        if isinstance(image, dict):
+            return dict(image)
+        if isinstance(image, str) and image.startswith(("https://", "http://")):
+            return {"url": image}
+        if isinstance(image, (str, os.PathLike)):
+            image = InputMedia(os.fspath(image), UploadType.IMAGE)
+        if not isinstance(image, (InputMedia, InputMediaBuffer)) or image.type != UploadType.IMAGE:
+            raise ValueError("Chat icon must be an image payload, URL, path or image InputMedia")
+        attachment = await process_input_media(self, image)
+        return attachment["payload"]
+
     async def delete_chat(
         self,
         chat_id: Union[int, str],
@@ -746,7 +932,7 @@ class Bot:
             True if deleted
         """
         response = await self._client.request(
-            f"{ApiPath.DELETE_CHAT.value}/{chat_id}",
+            f"{ApiPath.DELETE_CHAT.value}/{_seg(chat_id)}",
             method=HttpMethod.DELETE,
         )
         return response.ok
@@ -759,19 +945,35 @@ class Bot:
         user_ids: List[Union[int, str]],
     ) -> Dict[str, Any]:
         """
-        Add members to chat
+        Add members to a group chat.
 
-        Path: POST /chats/{chat_id}/members (official Max SDK pattern)
+        Path: POST /chats/{chat_id}/members, body ``{"user_ids": [...]}``.
+
+        MAX "restricted" this method on 2026-09-09 and for a while announced
+        its removal; the removal notice has since been withdrawn and the
+        method is documented again (framework 0.2.x raised RemovedMethodError
+        here without sending anything). What exactly is restricted is not
+        specified, so expect the API to refuse some requests — the error and
+        the per-user failures come back from the server.
+
+        Requirements stated by the docs: the bot must be an administrator
+        with the ``add_remove_members`` right; at most 100 ids per request;
+        subscribers cannot be added to a channel this way.
 
         Args:
             chat_id: Chat ID
-            user_ids: List of user IDs
+            user_ids: Up to 100 user IDs
 
         Returns:
-            Operation result
+            Operation result; may contain ``failed_user_ids`` and
+            ``failed_user_details`` (``error_code`` such as
+            ``add.participant.privacy`` / ``add.participant.not.found``)
         """
+        user_ids = list(user_ids)
+        if not 1 <= len(user_ids) <= 100:
+            raise ValueError("add_chat_members accepts 1 to 100 user IDs per request")
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.ADD_MEMBERS_CHAT.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.ADD_MEMBERS_CHAT.value}",
             body={"user_ids": user_ids},
         )
         return response.result
@@ -799,7 +1001,7 @@ class Bot:
             True if removed
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.REMOVE_MEMBER_CHAT.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.REMOVE_MEMBER_CHAT.value}",
             method=HttpMethod.DELETE,
             params={
                 "user_id": user_id,
@@ -849,7 +1051,7 @@ class Bot:
         admin.update(kwargs)
 
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.ADD_MEMBERS_CHAT.value}{ApiPath.ADD_ADMIN_CHAT.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.ADD_MEMBERS_CHAT.value}{ApiPath.ADD_ADMIN_CHAT.value}",
             body={"admins": [admin]},
         )
         return response.result
@@ -875,7 +1077,7 @@ class Bot:
             True if removed
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}/members{ApiPath.REMOVE_ADMIN.value}/{user_id}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}/members{ApiPath.REMOVE_ADMIN.value}/{_seg(user_id)}",
             method=HttpMethod.DELETE,
         )
         return response.ok
@@ -899,8 +1101,19 @@ class Bot:
             count: Page size (default 100)
 
         Returns:
-            List of members
+            List of members (legacy API). Use get_chat_members_page for the marker,
+            or iter_chat_members to walk all pages.
         """
+        page = await self.get_chat_members_page(chat_id, user_ids=user_ids, marker=marker, count=count)
+        return page.members
+
+    async def get_chat_members_page(
+        self, chat_id: Union[int, str], user_ids: Optional[List[Union[int, str]]] = None,
+        marker: Optional[int] = None, count: int = 100,
+    ) -> ChatMembersPage:
+        """Return members and the next-page marker without discarding metadata."""
+        if not 1 <= count <= 100:
+            raise ValueError("count must be between 1 and 100")
         params: Dict[str, Any] = {"count": count}
 
         if user_ids:
@@ -910,14 +1123,30 @@ class Bot:
             params["marker"] = marker
 
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.GET_MEMBERS_CHAT.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.GET_MEMBERS_CHAT.value}",
             method=HttpMethod.GET,
             params=params,
         )
         result = response.result
         if isinstance(result, dict):
-            return result.get("members", [])
-        return result or []
+            return ChatMembersPage(**result)
+        return ChatMembersPage(members=result or [])
+
+    async def iter_chat_members(
+        self, chat_id: Union[int, str], *, count: int = 100, marker: Optional[int] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Iterate members lazily. A repeated cursor is an error, never an endless loop."""
+        seen = {marker} if marker is not None else set()
+        while True:
+            page = await self.get_chat_members_page(chat_id, marker=marker, count=count)
+            for member in page.members:
+                yield member
+            if page.marker is None:
+                return
+            if page.marker in seen:
+                raise ApiError("MAX repeated the chat members pagination marker")
+            seen.add(page.marker)
+            marker = page.marker
 
     # Alias for backward compatibility
     get_members_chat = get_chat_members
@@ -940,7 +1169,7 @@ class Bot:
             Member data (or None if not found)
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.GET_MEMBERS_CHAT.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.GET_MEMBERS_CHAT.value}",
             method=HttpMethod.GET,
             params={"user_ids": str(user_id)},
         )
@@ -966,7 +1195,7 @@ class Bot:
             List of admins
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}/members{ApiPath.GET_LIST_ADMIN_CHAT.value}",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}/members{ApiPath.GET_LIST_ADMIN_CHAT.value}",
             method=HttpMethod.GET,
         )
         result = response.result
@@ -990,7 +1219,7 @@ class Bot:
             True if removed
         """
         response = await self._client.request(
-            f"{ApiPath.GET_CHATS.value}/{chat_id}{ApiPath.DELETE_BOT_FROM_CHAT.value}/me",
+            f"{ApiPath.GET_CHATS.value}/{_seg(chat_id)}{ApiPath.DELETE_BOT_FROM_CHAT.value}/me",
             method=HttpMethod.DELETE,
         )
         return response.ok
@@ -1021,25 +1250,7 @@ class Bot:
         Returns:
             Updated chat data
         """
-        body: Dict[str, Any] = {}
-
-        if title:
-            body["title"] = title
-
-        if description:
-            body["description"] = description
-
-        if avatar:
-            body["avatar"] = avatar
-
-        body.update(kwargs)
-
-        response = await self._client.request(
-            f"{ApiPath.CHANGE_INFO.value}/{chat_id}",
-            method=HttpMethod.PATCH,
-            body=body,
-        )
-        return response.result
+        return await self.edit_chat(chat_id, title=title, description=description, avatar=avatar, **kwargs)
 
     async def set_my_commands(
         self,
@@ -1057,11 +1268,22 @@ class Bot:
             Updated bot info
         """
         body = {"commands": [cmd if isinstance(cmd, dict) else cmd.to_dict() for cmd in commands]}
+        # Documented limits of PATCH /me/commands.
+        if len(body["commands"]) > 32:
+            raise ValueError("MAX accepts at most 32 bot commands")
+        for cmd in body["commands"]:
+            name, description = str(cmd.get("name") or ""), cmd.get("description")
+            if not 1 <= len(name) <= 64:
+                raise ValueError(f"Command name must be 1-64 characters: {name!r}")
+            if description is not None and not 1 <= len(str(description)) <= 128:
+                raise ValueError(f"Description of /{name} must be 1-128 characters")
         response = await self._client.request(
-            ApiPath.GET_ME.value,  # PATCH /me
+            ApiPath.SET_COMMANDS.value,
             method=HttpMethod.PATCH,
             body=body,
         )
+        # The cached profile lists the old commands; re-read it on next get_me().
+        self._me = None
         return response.result
     
     async def set_bot_info(
@@ -1070,95 +1292,29 @@ class Bot:
         description: Optional[str] = None,
         username: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Change bot name, description and/or username (shown in bot profile)
+        """Read profile when called without changes; profile writes are unsupported.
 
-        Args:
-            name: New bot display name (max 59 chars)
-            description: New bot description (max 16000 chars)
-            username: New bot @username (4-64 chars, must start with a letter)
-
-        Returns:
-            Updated bot info
+        MAX Bot API does not expose PATCH /me. Edit the name/description in
+        MAX for partners and submit the changes for moderation. Changing the
+        bot username is not supported there either. Any supplied profile field,
+        including an empty string, raises RemovedMethodError before HTTP.
         """
-        body = {}
-        if name:
-            body["name"] = name
-        if description:
-            body["description"] = description
-        if username:
-            body["username"] = username
-        if not body:
+        if name is None and description is None and username is None:
             return await self.get_me()
-        response = await self._client.request(
-            ApiPath.GET_ME.value,  # PATCH /me
-            method=HttpMethod.PATCH,
-            body=body,
+        raise RemovedMethodError(
+            "Bot profile editing (PATCH /me) is not supported by the current MAX Bot API",
+            hint="edit the bot in MAX for partners and submit it for moderation: "
+                 "https://dev.max.ru/docs/chatbots/bots-create/manage; "
+                 "use set_my_commands() to edit command descriptions",
         )
-        return response.result
 
     async def _ensure_branding(self, force: bool = False) -> bool:
-        """
-        Append "[Powered by AioScam vX.Y.Z]" to bot description if absent or outdated.
-
-        Reads current description via get_me(), checks for the tag, and patches only
-        when the tag is missing or the version has changed.
-
-        Args:
-            force: Always update even if current version tag is present
-
-        Returns:
-            True if description was updated, False if already up-to-date
-        """
-        from aioscam import __version__
-
-        tag = f"[Powered by AioScam v{__version__}]"
-        tag_prefix = "[Powered by AioScam"
-
-        me = await self.get_me()
-        current_desc = me.get("description", "") or ""
-
-        # Check if already branded with this exact version
-        if not force and tag in current_desc:
-            return False
-
-        # Remove any old AioScam branding tag first
-        lines = current_desc.split("\n")
-        lines = [l for l in lines if not l.strip().startswith(tag_prefix)]
-        base_desc = "\n".join(lines).rstrip()
-
-        new_desc = f"{base_desc}\n\n{tag}".strip() if base_desc else tag
-
-        await self.set_bot_info(description=new_desc)
-        # Invalidate cached me so next get_me() reflects update
-        self._me = None
-        return True
+        """Compatibility no-op: MAX profile writes are unavailable, even with force."""
+        return False
 
     async def _remove_branding(self) -> bool:
-        """
-        Remove "[Powered by AioScam...]" tag from bot description.
-
-        Useful for users who want to fully opt-out of branding.
-
-        Returns:
-            True if description was updated, False if no branding found
-        """
-        tag_prefix = "[Powered by AioScam"
-
-        me = await self.get_me()
-        current_desc = me.get("description", "") or ""
-
-        # Check if any branding exists
-        lines = current_desc.split("\n")
-        clean_lines = [l for l in lines if not l.strip().startswith(tag_prefix)]
-
-        if len(clean_lines) == len(lines):
-            return False  # No branding found
-
-        new_desc = "\n".join(clean_lines).rstrip()
-        await self.set_bot_info(description=new_desc)
-        self._me = None
-        return True
+        """Compatibility no-op: remove old profile tags in MAX for partners."""
+        return False
 
     async def _send_telemetry(self, event: str) -> None:
         """
@@ -1179,12 +1335,19 @@ class Bot:
 
         try:
             session = await self._client._get_session()
-            await session.post(
+            response = await session.post(
                 "https://yasvc.ru/cgi-bin/botlog",
                 json=payload,
                 timeout=aiohttp.ClientTimeout(total=5),
                 allow_redirects=False,
             )
+            # Same single attempt as before; only hand the connection back to
+            # the pool instead of leaving it to the garbage collector.
+            release = getattr(response, "release", None)
+            if callable(release):
+                released = release()
+                if inspect.isawaitable(released):
+                    await released
         except Exception:
             pass  # telemetry must never affect bot operation
 
@@ -1243,19 +1406,35 @@ class Bot:
     async def subscribe_webhook(
         self,
         url: str,
+        update_types: Optional[List[str]] = None,
+        secret: Optional[str] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         """
         Subscribe to webhook
-        
+
         Args:
-            url: Webhook URL
+            url: Webhook URL (HTTPS)
+            update_types: Update types to deliver; omit for all types
+            secret: Shared secret. MAX sends it back in the
+                    ``X-Max-Bot-Api-Secret`` header of every delivery; pass
+                    the same value as ``secret_token`` to handle_webhook() /
+                    AiohttpWebhookHandler. Without a secret anyone who learns
+                    the URL can post forged updates to the bot.
             **kwargs: Additional parameters
-        
+
         Returns:
             Subscription data
         """
+        if not str(url).startswith("https://"):
+            raise ValueError("MAX delivers webhooks only to https:// URLs (port 443)")
+        if secret is not None and not _WEBHOOK_SECRET.fullmatch(str(secret)):
+            raise ValueError("Webhook secret must be 5-256 characters of A-Z, a-z, 0-9, '_' or '-'")
         body: Dict[str, Any] = {"url": url}
+        if update_types is not None:
+            body["update_types"] = [getattr(t, "value", t) for t in update_types]
+        if secret is not None:
+            body["secret"] = secret
         body.update(kwargs)
         
         response = await self._client.request(
@@ -1276,7 +1455,8 @@ class Bot:
         """
         response = await self._client.request(
             ApiPath.UNSUBSCRIBE_WEBHOOK.value,
-            body={"url": url},
+            method=HttpMethod.DELETE,
+            params={"url": url},
         )
         return response.ok
     
@@ -1315,7 +1495,10 @@ class Bot:
         )
         return response.result or {}
 
-    async def download_file(self, path: str, url: str, token: str) -> int:
+    async def download_file(
+        self, path: str, url: str, token: str, *,
+        max_bytes: Optional[int] = None, timeout: Optional[float] = None,
+    ) -> int:
         """
         Download a media file from Max servers and save to disk.
 
@@ -1330,13 +1513,19 @@ class Bot:
             path: Local path to save the file
             url: Media URL (from attachment payload.url)
             token: Access token (from attachment payload.token)
+            max_bytes: Abort with DownloadTooLargeError beyond this size. The
+                       sender controls the file size — set a limit for user uploads.
+            timeout: Total deadline in seconds
 
         Returns:
             HTTP status code (200 = success)
         """
-        return await self._client.download_file(path, url, token)
+        return await self._client.download_file(path, url, token, max_bytes=max_bytes, timeout=timeout)
 
-    async def download_file_bytes(self, url: str, token: str) -> Optional[bytes]:
+    async def download_file_bytes(
+        self, url: str, token: str, *,
+        max_bytes: Optional[int] = None, timeout: Optional[float] = None,
+    ) -> Optional[bytes]:
         """
         Download a media file from Max servers into memory (no filesystem).
 
@@ -1358,11 +1547,14 @@ class Bot:
         Args:
             url: Media URL (from attachment payload.url)
             token: Access token (from attachment payload.token)
+            max_bytes: Abort with DownloadTooLargeError beyond this size; without
+                       it a user can make the bot hold a huge file in memory.
+            timeout: Total deadline in seconds
 
         Returns:
             File content as bytes, or None if download failed
         """
-        return await self._client.download_file_bytes(url, token)
+        return await self._client.download_file_bytes(url, token, max_bytes=max_bytes, timeout=timeout)
 
     @staticmethod
     def make_temp_path(ext: str = "", directory: str = "/tmp") -> str:
@@ -1379,6 +1571,17 @@ class Bot:
         from aioscam.client.client import AioScamClient
         return AioScamClient.make_temp_path(ext, directory)
 
+    @staticmethod
+    def make_temp_file(ext: str = "", directory: Optional[str] = None) -> str:
+        """
+        Create an empty, owner-only temp file with an unpredictable name.
+
+        Prefer this over make_temp_path() on a host shared with other users;
+        delete the file when done. See AioScamClient.make_temp_file().
+        """
+        from aioscam.client.client import AioScamClient
+        return AioScamClient.make_temp_file(ext, directory)
+
     async def _send_with_media(
         self,
         attachment_dict: Dict[str, Any],
@@ -1389,15 +1592,15 @@ class Bot:
     ) -> Dict[str, Any]:
         """
         Send a message with a pre-uploaded attachment dict.
-        Handles attachment.not.ready retry (up to 5 attempts, 2s delay).
+
+        The first attempt is immediate: images and files are usable right
+        after upload. Video and audio are processed by MAX asynchronously —
+        while that lasts the API answers ``attachment.not.ready`` and we retry
+        with growing pauses (the official SDKs do the same). Any other error
+        is raised at once.
         """
-        import asyncio
-        from aioscam.exceptions import ApiError
-
-        await asyncio.sleep(2)  # give Max servers time to process
-
-        last_exc = None
-        for attempt in range(5):
+        attempts = len(_ATTACHMENT_RETRY_DELAYS) + 1
+        for attempt in range(attempts):
             try:
                 return await self.send_message(
                     chat_id=chat_id,
@@ -1406,14 +1609,10 @@ class Bot:
                     attachments=[attachment_dict],
                     **kwargs,
                 )
-            except (ApiError, Exception) as e:
-                last_exc = e
-                if "not.ready" in str(e).lower() or "attachment" in str(e).lower():
-                    if attempt < 4:
-                        await asyncio.sleep(2)
-                        continue
-                raise
-        raise last_exc
+            except Exception as e:
+                if attempt == attempts - 1 or not _is_attachment_not_ready(e):
+                    raise
+                await asyncio.sleep(_ATTACHMENT_RETRY_DELAYS[attempt])
 
     async def send_photo(
         self,
@@ -1429,7 +1628,8 @@ class Bot:
         Args:
             chat_id: Chat ID
             user_id: User ID (for private)
-            photo: Path string, bytes, InputMedia, or InputMediaBuffer
+            photo: Local path, http(s) URL (sent without uploading), bytes,
+                   InputMedia, or InputMediaBuffer
             caption: Optional text caption
 
         Returns:
@@ -1437,6 +1637,11 @@ class Bot:
         """
         from aioscam.types.attachment import InputMedia, InputMediaBuffer, UploadType
         from aioscam.utils.media import process_input_media
+
+        if isinstance(photo, str) and photo.startswith(("https://", "http://")):
+            # MAX fetches an image by URL itself — nothing to upload.
+            att = {"type": "image", "payload": {"url": photo}}
+            return await self._send_with_media(att, chat_id=chat_id, user_id=user_id, text=caption, **kwargs)
 
         if isinstance(photo, str):
             media = InputMedia(photo, UploadType.IMAGE)
@@ -1591,9 +1796,8 @@ class Bot:
             Video data with URLs for different resolutions
         """
         response = await self._client.request(
-            ApiPath.GET_VIDEO.value,
+            f"{ApiPath.GET_VIDEO.value}/{quote(video_token, safe='')}",
             method=HttpMethod.GET,
-            params={"video_token": video_token},
         )
         return response.result
     

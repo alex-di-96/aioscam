@@ -48,7 +48,7 @@ class Command(BaseFilter):
             if not text.startswith(tuple(self.prefixes)):
                 return FilterResult(passed=False)
 
-            command_match = re.match(r'^[/\'](\w+)', text)
+            command_match = re.match(r'^[%s](\w+)(?=\s|$)' % re.escape(self.prefixes), text)
             if not command_match:
                 return FilterResult(passed=False)
 
@@ -249,8 +249,9 @@ class ContentType(BaseFilter):
             
             if has_attachments:
                 for attachment in message.attachments:
-                    if attachment.type.value in self.content_types:
-                        return FilterResult(passed=True, data={"content_type": attachment.type.value})
+                    attachment_type = getattr(attachment.type, "value", attachment.type)
+                    if attachment_type in self.content_types:
+                        return FilterResult(passed=True, data={"content_type": attachment_type})
             
             return FilterResult(passed=False)
         except Exception:
@@ -273,16 +274,16 @@ class ChatType(BaseFilter):
     async def __call__(self, event) -> FilterResult:
         try:
             message = getattr(event, 'message', None)
-            if not message:
-                return FilterResult(passed=False)
-            
-            chat = getattr(message, 'chat', None)
+            chat = getattr(message, 'recipient', None) or getattr(message, 'chat', None)
+            if chat is None:
+                chat = getattr(event, 'chat', None)
             if not chat:
                 return FilterResult(passed=False)
             
-            chat_type = chat.type.value if hasattr(chat.type, 'value') else str(chat.type)
-            
-            if chat_type in self.chat_types:
+            chat_type = getattr(chat, 'chat_type', None) or getattr(chat, 'type', None)
+            chat_type = getattr(chat_type, 'value', chat_type)
+            aliases = {"private": "dialog", "group": "chat", "supergroup": "chat"}
+            if aliases.get(chat_type, chat_type) in {aliases.get(t, t) for t in self.chat_types}:
                 return FilterResult(passed=True, data={"chat_type": chat_type})
             
             return FilterResult(passed=False)

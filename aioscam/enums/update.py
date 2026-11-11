@@ -13,12 +13,18 @@ class UpdateType(str, Enum):
     BOT_STOPPED = "bot_stopped"
     BOT_ADDED = "bot_added"
     BOT_REMOVED = "bot_removed"
+    BOT_ADMIN_PERMISSIONS_CHANGED = "bot_admin_permissions_changed"
     
     # Message events
     MESSAGE_CREATED = "message_created"
     MESSAGE_EDITED = "message_edited"
     MESSAGE_REMOVED = "message_removed"
     MESSAGE_CALLBACK = "message_callback"
+
+    # Channel comment events (August 2026)
+    COMMENT_CREATED = "comment_created"
+    COMMENT_EDITED = "comment_edited"
+    COMMENT_REMOVED = "comment_removed"
     
     # Chat events
     MESSAGE_CHAT_CREATED = "message_chat_created"

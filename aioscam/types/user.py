@@ -44,7 +44,7 @@ class User(MaxObject):
             parts.append(self.first_name)
         if self.last_name:
             parts.append(self.last_name)
-        return " ".join(parts) or self.display_name or self.username or f"User#{self.id}"
+        return " ".join(parts) or self.name or self.display_name or self.username or f"User#{self.id}"
     
     def mention(self) -> str:
         """Get user mention"""

@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 
 from aioscam.enums import ApiPath, HttpMethod, ParseMode
 from aioscam.methods.base import BaseMethod
+from aioscam.utils.formatting import resolve_format
 
 
 class SendMessage(BaseMethod):
@@ -27,6 +28,7 @@ class SendMessage(BaseMethod):
         keyboard: Optional[Dict] = None,
         format: Optional[str] = None,
         attachments: Optional[list] = None,
+        disable_link_preview: Optional[bool] = None,
     ):
         super().__init__(ApiPath.SEND_MESSAGE.value, method=HttpMethod.POST)
         self.chat_id = chat_id
@@ -37,6 +39,7 @@ class SendMessage(BaseMethod):
         self.keyboard = keyboard
         self.format = format
         self.attachments = attachments
+        self.disable_link_preview = disable_link_preview
 
     @property
     def params(self) -> Optional[Dict[str, Any]]:
@@ -45,6 +48,8 @@ class SendMessage(BaseMethod):
             params["chat_id"] = self.chat_id
         if self.user_id is not None:
             params["user_id"] = self.user_id
+        if self.disable_link_preview is not None:
+            params["disable_link_preview"] = self.disable_link_preview
         return params if params else None
 
     @property
@@ -54,10 +59,10 @@ class SendMessage(BaseMethod):
             "attachments": [],
         }
 
-        if self.format:
-            body["format"] = self.format
-        elif self.parse_mode:
-            body["format"] = self.parse_mode.value
+        # format="none" switches markup off even if the bot has a default mode.
+        message_format = resolve_format(self.format, self.parse_mode)
+        if message_format:
+            body["format"] = message_format
 
         if self.keyboard:
             if self.keyboard.get("type") == "inline_keyboard":

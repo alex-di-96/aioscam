@@ -11,7 +11,7 @@ from aioscam.enums.intent import Intent
 from aioscam.enums.message_link import MessageLinkType
 from aioscam.enums.parse_mode import ParseMode
 from aioscam.enums.sender_action import SenderAction
-from aioscam.enums.text_style import TextStyle
+from aioscam.enums.text_style import MarkupType, TextStyle
 from aioscam.enums.update import UpdateType
 from aioscam.enums.upload import UploadType
 
@@ -25,6 +25,7 @@ __all__ = [
     "ChatPermission",
     "HttpMethod",
     "Intent",
+    "MarkupType",
     "MessageLinkType",
     "ParseMode",
     "SenderAction",

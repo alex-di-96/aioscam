@@ -16,3 +16,4 @@ class AttachmentType(str, Enum):
     CONTACT = "contact"
     LOCATION = "location"
     SHARE = "share"
+    INLINE_KEYBOARD = "inline_keyboard"

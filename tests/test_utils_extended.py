@@ -20,7 +20,7 @@ class TestTextFormat:
         assert TextFormat.italic("text") == "_text_"
 
     def test_underline(self):
-        assert TextFormat.underline("text") == "__text__"
+        assert TextFormat.underline("text") == "++text++"  # official MAX syntax
 
     def test_italic_differs_from_underline(self):
         assert TextFormat.italic("x") != TextFormat.underline("x")
@@ -42,7 +42,7 @@ class TestTextFormat:
         assert TextFormat.link("click", "https://example.com") == "[click](https://example.com)"
 
     def test_mention(self):
-        assert TextFormat.mention("User", 123) == "[User](user://123)"
+        assert TextFormat.mention("User", 123) == "[User](max://user/123)"  # official MAX scheme
 
     def test_aliases(self):
         assert Bold("hi") == TextFormat.bold("hi")

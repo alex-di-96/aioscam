@@ -34,6 +34,10 @@ class AioScamError(Exception):
         return self.message
 
 
+class RemovedMethodError(AioScamError):
+    """Operation removed or unsupported in the current API; no HTTP was sent."""
+
+
 class ApiError(AioScamError):
     """
     Error raised when Max API returns an error response.
@@ -88,6 +92,17 @@ class TimeoutError(NetworkError):
             message,
             status=status,
             hint=hint or "increase timeout= on Bot()/AioScamClient, or check for a slow/unstable connection",
+        )
+
+
+class DownloadTooLargeError(NetworkError):
+    """A media download exceeded the caller's ``max_bytes`` limit and was aborted."""
+
+    def __init__(self, message: str, status: Optional[int] = None, hint: str = ""):
+        super().__init__(
+            message,
+            status=status,
+            hint=hint or "raise max_bytes, or reject attachments of this size before downloading",
         )
 
 

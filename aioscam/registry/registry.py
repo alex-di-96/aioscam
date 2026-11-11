@@ -29,7 +29,6 @@ import json
 import logging
 import sqlite3
 import time
-import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -45,6 +44,7 @@ REGISTRY_UPDATE_TYPES = {
     "bot_started",
     "chat_title_changed",
     "dialog_removed",
+    "bot_admin_permissions_changed",
 }
 
 _SCHEMA = """
@@ -90,6 +90,7 @@ class ChatRegistry:
         # the same path reuse this connection (see aioscam.db.Database)
         self._db = Database.open(path)
         self._started = False
+        self._released = False
 
     # ==================== lifecycle ====================
 
@@ -97,11 +98,17 @@ class ChatRegistry:
         """Open the shared database and apply this component's schema."""
         if self._started:
             return
+        if self._released:
+            self._db = Database.open(self._db.path)
+            self._released = False
         await self._db.executescript(_SCHEMA)
         self._started = True
         logger.info(f"ChatRegistry started: {self._db.path}")
 
     async def close(self) -> None:
+        if self._released:
+            return
+        self._released = True
         await self._db.close()
         self._started = False
 
@@ -214,6 +221,20 @@ class ChatRegistry:
             elif update_type == "chat_title_changed":
                 title = getattr(update, "title", None)
                 await self.upsert_chat(chat_id, type=chat_type, title=title)
+            elif update_type == "bot_admin_permissions_changed":
+                await self.upsert_chat(chat_id, type=chat_type)
+                is_admin = getattr(update, "is_admin", None)
+                permissions = getattr(update, "permissions", None)
+                if is_admin is False:
+                    permissions = []
+                # Missing rights must clear, not preserve, stale cached grants.
+                complete = is_admin is not None and permissions is not None
+                await self._execute(
+                    "UPDATE chats SET bot_is_admin=?, bot_permissions=?, "
+                    "permissions_checked_at=? WHERE chat_id=?",
+                    (is_admin, json.dumps(permissions) if permissions is not None else None,
+                     time.time() if complete else 0, chat_id),
+                )
             else:
                 # bot_added, bot_started, message_created, callbacks, ... —
                 # anything alive in this chat proves the bot is still there
@@ -237,7 +258,17 @@ class ChatRegistry:
             # bot_started and dialog-level events carry a bare chat_id;
             # bot_added/bot_removed refer to group chats
             update_type = getattr(update, "update_type", "") or ""
-            chat_type = "dialog" if update_type in ("bot_started", "dialog_removed") else "chat"
+            if update_type in ("bot_started", "bot_stopped", "dialog_removed", "dialog_cleared", "dialog_muted", "dialog_unmuted"):
+                chat_type = "dialog"
+            elif getattr(update, "is_channel", False) or update_type.startswith("comment_"):
+                chat_type = "channel"
+            elif update_type == "bot_added" or (
+                update_type == "bot_admin_permissions_changed"
+                and getattr(update, "is_channel", None) is False
+            ):
+                chat_type = "chat"
+            else:
+                chat_type = None  # A title/membership event must not turn a known channel into a group.
             return chat_id, chat_type
         return None, None
 
@@ -248,11 +279,12 @@ class ChatRegistry:
         bot: Any,
         refresh_permissions: bool = True,
         permissions_ttl: float = 3600.0,
+        bootstrap: bool = False,
     ) -> Dict[str, int]:
         """
         Reconcile the registry against the live API.
 
-        1. Best-effort bootstrap via the deprecated GET /chats while it lasts.
+        1. Populate known chats from incoming updates or explicit upsert_chat calls.
         2. Per known chat: GET /chats/{id} — 403/404 marks it removed,
            success refreshes title/status/participants.
         3. Optionally refresh bot permissions via /chats/{id}/members/me for
@@ -261,32 +293,15 @@ class ChatRegistry:
         Returns:
             Stats dict: {"bootstrapped", "checked", "updated", "removed"}
         """
-        from aioscam.exceptions import ForbiddenError, NotFoundError
+        from aioscam.exceptions import ForbiddenError, NotFoundError, RemovedMethodError
+
+        if bootstrap:
+            raise RemovedMethodError(
+                "ChatRegistry.sync(bootstrap=True) relied on the removed GET /chats",
+                hint="populate the registry from webhook events or upsert_chat(), then call sync()",
+            )
 
         stats = {"bootstrapped": 0, "checked": 0, "updated": 0, "removed": 0}
-
-        # 1. bootstrap — the listing may already be gone, ignore any failure
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", DeprecationWarning)
-                listed = await bot.get_chats()
-            for chat in listed or []:
-                cid = chat.get("chat_id")
-                if cid is None:
-                    continue
-                await self.upsert_chat(
-                    cid,
-                    type=chat.get("type"),
-                    title=chat.get("title"),
-                    status=chat.get("status"),
-                    is_public=chat.get("is_public"),
-                    link=chat.get("link"),
-                    owner_id=chat.get("owner_id"),
-                    participants_count=chat.get("participants_count"),
-                )
-                stats["bootstrapped"] += 1
-        except Exception as e:
-            logger.info(f"sync bootstrap via GET /chats unavailable: {e}")
 
         # 2. reconcile every known chat via point lookups
         now = time.time()

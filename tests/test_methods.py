@@ -111,7 +111,7 @@ class TestGetUpdates:
 
     def test_getupdates_params_with_types(self):
         method = GetUpdates(types=["message_created"])
-        assert method.params["types"] == ["message_created"]
+        assert method.params["types"] == "message_created"
 
     def test_getupdates_limit_capped(self):
         method = GetUpdates(limit=2000)

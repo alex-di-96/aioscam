@@ -155,16 +155,66 @@ def _bot_mock(**overrides):
     return bot
 
 
+class TestAdminPermissionsChanged:
+    @pytest.mark.asyncio
+    async def test_revocation_clears_cached_grants(self, registry):
+        await registry.upsert_chat(-1, type="channel", bot_is_admin=True,
+                                   bot_permissions=["write"], permissions_checked_at=time.time())
+        await registry.apply_update(Update(
+            update_type="bot_admin_permissions_changed", chat_id=-1,
+            is_channel=True, is_admin=False, permissions=None,
+        ))
+        chat = await registry.get(-1)
+        assert chat["bot_is_admin"] == 0
+        assert chat["bot_permissions"] == []
+        assert chat["type"] == "channel"
+
+    @pytest.mark.asyncio
+    async def test_incomplete_event_invalidates_permissions(self, registry):
+        await registry.upsert_chat(-1, type="chat", bot_is_admin=True,
+                                   bot_permissions=["write"], permissions_checked_at=time.time())
+        await registry.apply_update(Update(update_type="bot_admin_permissions_changed", chat_id=-1))
+        chat = await registry.get(-1)
+        assert chat["bot_is_admin"] is None
+        assert chat["bot_permissions"] is None
+        assert chat["permissions_checked_at"] == 0
+
+    @pytest.mark.asyncio
+    async def test_permissions_event_dispatch_and_roundtrip(self, registry):
+        from aioscam.registry.registry import REGISTRY_UPDATE_TYPES
+        from aioscam.types import BotAdminPermissionsChanged
+
+        update = BotAdminPermissionsChanged(
+            timestamp=1, chat_id=-1, user_id=2, bot_id=3,
+            is_channel=False, is_admin=True, permissions=["future_permission"],
+        )
+        assert update.update_type in REGISTRY_UPDATE_TYPES
+        assert Update(**update.model_dump()).permissions == ["future_permission"]
+        assert update.recipient.chat_type == "chat"
+        dp = Dispatcher(registry=registry)
+        seen = []
+
+        @dp.bot_admin_permissions_changed()
+        async def changed(event):
+            seen.append(event.event.bot_id)
+
+        await dp.feed_update(Bot(token="test_token"), update)
+        assert seen == [3]
+        assert (await registry.get(-1))["bot_permissions"] == ["future_permission"]
+
+
 class TestSync:
     @pytest.mark.asyncio
-    async def test_bootstrap_from_get_chats(self, registry):
+    async def test_removed_bootstrap_fails_without_http(self, registry):
+        from aioscam.exceptions import RemovedMethodError
         bot = _bot_mock(
             chats=[{"chat_id": -1, "type": "chat", "title": "G1", "participants_count": 3}],
             chat_by_id=lambda **kw: {"chat_id": -1, "type": "chat", "title": "G1"},
         )
-        stats = await registry.sync(bot, refresh_permissions=False)
-        assert stats["bootstrapped"] == 1
-        assert (await registry.get(-1))["title"] == "G1"
+        with pytest.raises(RemovedMethodError, match="upsert_chat"):
+            await registry.sync(bot, refresh_permissions=False, bootstrap=True)
+        bot.get_chats.assert_not_called()
+        bot.get_chat_by_id.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_dead_chat_marked_removed(self, registry):

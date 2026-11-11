@@ -42,6 +42,18 @@ from aioscam.webapp.init_data import (
     validate_init_data,
 )
 from aioscam.webapp.events import EventStreamManager
+from aioscam.webapp.session import (
+    SessionGrant,
+    SessionTicket,
+    WebAppInitDataReusedError,
+    WebAppSession,
+    WebAppSessionError,
+    WebAppSessionExpiredError,
+    WebAppSessionLimitError,
+    WebAppSessionManager,
+    WebAppSessionRequiredError,
+    WebAppSessionRevokedError,
+)
 
 __all__ = [
     # Models
@@ -61,4 +73,15 @@ __all__ = [
     "validate_contact",
     # SSE
     "EventStreamManager",
+    # Sessions — short-lived keys renewed by the page (see aioscam.webapp.session)
+    "WebAppSessionManager",
+    "WebAppSession",
+    "SessionGrant",
+    "SessionTicket",
+    "WebAppSessionError",
+    "WebAppSessionExpiredError",
+    "WebAppSessionRevokedError",
+    "WebAppSessionRequiredError",
+    "WebAppInitDataReusedError",
+    "WebAppSessionLimitError",
 ]

@@ -115,6 +115,29 @@ class TestWebAppInitData:
 # ---------------------------------------------------------------------------
 
 class TestValidateInitData:
+    @pytest.mark.parametrize("key", ["hash", "user", "auth_date"])
+    def test_duplicate_parameters_rejected(self, key):
+        raw = _make_init_data(_fresh_params())
+        # Even a duplicate before the genuine value must not be discarded by dict().
+        with pytest.raises(WebAppDataError, match="duplicate"):
+            validate_init_data(f"{key}=other&{raw}", BOT_TOKEN)
+
+    @pytest.mark.parametrize("key", ["user", "chat"])
+    @pytest.mark.parametrize("value", ["null", "[]", "not-json", '{"id":1}'])
+    def test_malformed_signed_objects_rejected(self, key, value):
+        raw = _make_init_data(_fresh_params(**{key: value}))
+        with pytest.raises(WebAppDataError, match=f"invalid {key}"):
+            validate_init_data(raw, BOT_TOKEN)
+
+    def test_non_ascii_hash_is_a_validation_error(self):
+        with pytest.raises(WebAppDataError):
+            validate_init_data("auth_date=1&hash=не-хеш", BOT_TOKEN)
+
+    @pytest.mark.parametrize("value", [None, 42, {"hash": "x"}])
+    def test_non_string_init_data_rejected(self, value):
+        with pytest.raises(WebAppDataError):
+            validate_init_data(value, BOT_TOKEN)
+
     def test_valid_minimal(self):
         raw = _make_init_data({"auth_date": str(int(time.time())), "query_id": "q1"})
         result = validate_init_data(raw, BOT_TOKEN)

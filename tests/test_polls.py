@@ -17,9 +17,10 @@ def _bot(mid="mid.1"):
     return bot
 
 
-def _vote_event(bot, poll_id, option_idx, user_id=10, callback_id="cb1", name="User Ten"):
+def _vote_event(bot, poll_id, option_idx, user_id=10, callback_id="cb1", name="User Ten", chat_id=1):
     event = MagicMock()
     event.bot = bot
+    event.chat_id = chat_id  # polls in these tests live in chat 1
     event.callback_data = f"apoll:{poll_id}:{option_idx}"
     event.user_id = user_id
     event.callback_id = callback_id

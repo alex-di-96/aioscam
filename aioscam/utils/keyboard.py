@@ -92,6 +92,11 @@ class KeyboardBuilder:
         btn = MessageButton(text=text, query=query)
         self._current_row.append(btn)
         return self
+
+    def message(self, text: str) -> "KeyboardBuilder":
+        """Add a MAX button that sends its displayed text to the bot."""
+        self._current_row.append(MessageButton(text=text))
+        return self
     
     def clipboard(self, text: str, copy_text: str) -> "KeyboardBuilder":
         """
@@ -179,13 +184,14 @@ class KeyboardBuilder:
         Returns:
             Keyboard or InlineKeyboard
         """
+        rows = [row.copy() for row in self.buttons]
         if self._current_row:
-            self.buttons.append(self._current_row.copy())
+            rows.append(self._current_row.copy())
 
         if self.inline:
-            keyboard = InlineKeyboard(buttons=self.buttons.copy())
+            keyboard = InlineKeyboard(buttons=rows)
         else:
-            keyboard = Keyboard(buttons=self.buttons.copy())
+            keyboard = Keyboard(buttons=rows)
             keyboard.one_time = one_time
             keyboard.resize = resize
 

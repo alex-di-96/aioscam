@@ -9,7 +9,7 @@ from aioscam.enums import HttpMethod
 def _serialize(value: Any) -> Any:
     """Recursively convert Pydantic models and enums to JSON-safe types."""
     if hasattr(value, "model_dump"):
-        return _serialize(value.model_dump())
+        return _serialize(value.model_dump(by_alias=True))
     if hasattr(value, "dict"):
         return _serialize(value.dict())
     if hasattr(value, "value"):
@@ -94,6 +94,9 @@ class RequestBuilder:
             request["json"] = _serialize(self.body)
         
         if self.params:
-            request["params"] = self.params
+            request["params"] = {
+                key: str(value).lower() if isinstance(value, bool) else value
+                for key, value in _serialize(self.params).items()
+            }
         
         return request

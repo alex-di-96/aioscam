@@ -57,36 +57,15 @@ class TestGetMeFromChat:
 # ─── Chat methods ─────────────────────────────────────────────────────────────
 
 class TestGetChats:
-    """GET /chats was removed from Max API in June 2026 — the method is deprecated."""
+    """Removed operations fail locally with migration guidance."""
 
     @pytest.mark.asyncio
-    async def test_returns_list(self):
-        bot = _bot(result=[{"id": 1}, {"id": 2}])
-        with pytest.warns(DeprecationWarning):
-            result = await bot.get_chats()
-        assert len(result) == 2
-
-    @pytest.mark.asyncio
-    async def test_none_result_returns_empty(self):
-        bot = _bot(result=None)
-        with pytest.warns(DeprecationWarning):
-            result = await bot.get_chats()
-        assert result == []
-
-    @pytest.mark.asyncio
-    async def test_chats_extracted_from_dict_result(self):
-        # Live platform-api2 responds {"chats": [...]} (verified 2026-07-11)
-        bot = _bot(result={"chats": [{"chat_id": 1}]})
-        with pytest.warns(DeprecationWarning):
-            result = await bot.get_chats()
-        assert result == [{"chat_id": 1}]
-
-    @pytest.mark.asyncio
-    async def test_uses_get_method(self):
+    async def test_removed_without_http_request(self):
+        from aioscam.exceptions import RemovedMethodError
         bot = _bot()
-        with pytest.warns(DeprecationWarning):
+        with pytest.raises(RemovedMethodError, match="ChatRegistry"):
             await bot.get_chats()
-        assert _last_call(bot).kwargs.get("method") == HttpMethod.GET
+        bot._client.request.assert_not_called()
 
 
 class TestGetChatById:
@@ -229,19 +208,24 @@ class TestGetChatMember:
 
 
 class TestAddChatMembers:
+    # MAX withdrew the "removed on 2026-09-30" notice: the method is documented
+    # again as "restricted", so the request is sent and the server decides.
     @pytest.mark.asyncio
-    async def test_passes_user_ids(self):
-        bot = _bot(result={"added": 2})
-        await bot.add_chat_members(chat_id=1, user_ids=[10, 20])
-        assert _path(bot) == "/chats/1/members"
-        body = _last_call(bot).kwargs.get("body", {})
-        assert body["user_ids"] == [10, 20]
+    @pytest.mark.parametrize("method", ["add_chat_members", "add_members_chat"])
+    async def test_posts_user_ids_to_chat_members(self, method):
+        bot = _bot(result={"success": True})
+        await getattr(bot, method)(chat_id=1, user_ids=[10, 20])
+        args, kwargs = bot._client.request.call_args
+        assert args[0] == "/chats/1/members"
+        assert kwargs["body"] == {"user_ids": [10, 20]}
 
     @pytest.mark.asyncio
-    async def test_alias_add_members_chat(self):
-        bot = _bot(result={})
-        await bot.add_members_chat(chat_id=1, user_ids=[5])
-        assert _path(bot) == "/chats/1/members"
+    @pytest.mark.parametrize("user_ids", [[], list(range(101))])
+    async def test_rejects_empty_and_oversized_batches_before_http(self, user_ids):
+        bot = _bot()
+        with pytest.raises(ValueError, match="1 to 100"):
+            await bot.add_chat_members(chat_id=1, user_ids=user_ids)
+        bot._client.request.assert_not_called()
 
 
 class TestRemoveMemberChat:
@@ -405,11 +389,13 @@ class TestSubscribeWebhook:
 
 class TestUnsubscribeWebhook:
     @pytest.mark.asyncio
-    async def test_passes_url_in_body(self):
+    async def test_passes_url_in_query(self):
         bot = _bot()
         await bot.unsubscribe_webhook(url="https://example.com/webhook")
-        body = _last_call(bot).kwargs.get("body", {})
-        assert body["url"] == "https://example.com/webhook"
+        request = _last_call(bot)
+        assert request.kwargs["method"] == HttpMethod.DELETE
+        assert request.kwargs["params"]["url"] == "https://example.com/webhook"
+        assert "body" not in request.kwargs
 
     @pytest.mark.asyncio
     async def test_returns_ok(self):
@@ -481,8 +467,8 @@ class TestGetVideo:
     async def test_passes_token_as_param(self):
         bot = _bot(result={"url": "..."})
         await bot.get_video(video_token="vtok_xyz")
-        params = _last_call(bot).kwargs.get("params", {})
-        assert params["video_token"] == "vtok_xyz"
+        assert _last_call(bot).args[0] == "/videos/vtok_xyz"
+        assert "params" not in _last_call(bot).kwargs
 
 
 # ─── get_last_marker ─────────────────────────────────────────────────────────

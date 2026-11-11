@@ -4,10 +4,12 @@ Exceptions for AioScam
 
 from aioscam.exceptions.exceptions import (
     AioScamError,
+    RemovedMethodError,
     ApiError,
     BotTokenError,
     NetworkError,
     TimeoutError,
+    DownloadTooLargeError,
     RetryAfter,
     UnauthorizedError,
     ForbiddenError,
@@ -19,10 +21,12 @@ from aioscam.exceptions.exceptions import (
 
 __all__ = [
     "AioScamError",
+    "RemovedMethodError",
     "ApiError",
     "BotTokenError",
     "NetworkError",
     "TimeoutError",
+    "DownloadTooLargeError",
     "RetryAfter",
     "UnauthorizedError",
     "ForbiddenError",

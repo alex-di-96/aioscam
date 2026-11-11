@@ -3,6 +3,7 @@ Keyboard and button types
 """
 
 from typing import List, Optional
+from pydantic import Field, model_serializer
 from aioscam.types.base import MaxObject
 from aioscam.enums import ButtonType
 
@@ -16,34 +17,49 @@ class Button(MaxObject):
         type: Button type
     """
     
-    text: str
+    text: str = Field(min_length=1, max_length=128)
     type: ButtonType
     
     def to_dict(self) -> dict:
-        """Convert button to API dictionary"""
+        """One wire representation for direct, builder and nested serialization."""
         result = {
             "text": self.text,
             "type": self.type.value if hasattr(self.type, 'value') else str(self.type),
         }
         
-        # Add type-specific fields
-        if hasattr(self, 'callback_data'):
-            result["callback_data"] = self.callback_data
-        if hasattr(self, 'url'):
-            result["url"] = self.url
-        if hasattr(self, 'chat_id'):
-            result["chat_id"] = self.chat_id
-        if hasattr(self, 'query'):
-            result["query"] = self.query
-        if hasattr(self, 'web_app') and self.web_app is not None:
-            result["web_app"] = self.web_app
-        if hasattr(self, 'contact_id') and self.contact_id is not None:
-            result["contact_id"] = self.contact_id
-        if hasattr(self, 'payload') and getattr(self, 'type', None) and \
-                self.type == ButtonType.OPEN_APP and self.payload is not None:
-            result["payload"] = self.payload
-        
+        if not 1 <= len(self.text) <= 128:
+            raise ValueError("Button text must contain 1–128 characters")
+        if self.type == ButtonType.CALLBACK:
+            result["payload"] = getattr(self, "callback_data", getattr(self, "payload", None))
+        elif self.type == ButtonType.CLIPBOARD:
+            result["payload"] = getattr(self, "payload", None)
+        elif self.type == ButtonType.LINK:
+            result["url"] = getattr(self, "url", None)
+            if not isinstance(result["url"], str) or not 1 <= len(result["url"]) <= 2048:
+                raise ValueError("Link button URL must contain 1–2048 characters")
+        elif self.type == ButtonType.OPEN_APP:
+            for key in ("web_app", "contact_id", "payload"):
+                value = getattr(self, key, None)
+                if value is not None:
+                    result[key] = value
+        elif self.type == ButtonType.MESSAGE:
+            query = getattr(self, "query", None)
+            if query and query != self.text:
+                raise ValueError("MAX message buttons send their text, not query; use message(text) or a callback")
+        elif self.type == ButtonType.CHAT:
+            # Legacy-only button, not part of the current documented API.
+            for key in ("chat_id", "chat_title", "chat_description"):
+                value = getattr(self, key, None)
+                if value is not None:
+                    result[key] = value
+        if self.type in (ButtonType.CALLBACK, ButtonType.CLIPBOARD):
+            if not isinstance(result["payload"], str) or len(result["payload"]) > 1024:
+                raise ValueError("Button payload must be a string of at most 1024 characters")
         return result
+
+    @model_serializer
+    def _serialize(self):
+        return self.to_dict()
 
 
 class CallbackButton(Button):
@@ -55,7 +71,7 @@ class CallbackButton(Button):
     """
     
     type: ButtonType = ButtonType.CALLBACK
-    callback_data: str
+    callback_data: str = Field(alias="payload", max_length=1024)
 
 
 class LinkButton(Button):
@@ -84,14 +100,14 @@ class ChatButton(Button):
 
 class MessageButton(Button):
     """
-    Message button (switches to inline mode)
+    Message button: sends its displayed text on behalf of the user.
     
     Attributes:
-        query: Inline query
+        query: Legacy argument; a separate hidden query is not supported by MAX.
     """
     
     type: ButtonType = ButtonType.MESSAGE
-    query: str
+    query: Optional[str] = None
 
 
 class ClipboardButton(Button):
@@ -104,8 +120,7 @@ class ClipboardButton(Button):
     """
 
     type: ButtonType = ButtonType.CLIPBOARD
-    text: str
-    payload: str = ""
+    payload: str = Field(default="", max_length=1024)
 
 
 class OpenAppButton(Button):
@@ -140,6 +155,19 @@ class RequestGeoLocationButton(Button):
     type: ButtonType = ButtonType.REQUEST_GEO_LOCATION
 
 
+def _serialize_rows(rows: List[List[Button]]) -> list:
+    if len(rows) > 30:
+        raise ValueError("MAX keyboards support at most 30 rows")
+    serialized = []
+    wide_types = {ButtonType.LINK, ButtonType.OPEN_APP, ButtonType.REQUEST_CONTACT, ButtonType.REQUEST_GEO_LOCATION}
+    for row in rows:
+        limit = 3 if any(button.type in wide_types for button in row) else 7
+        if not 1 <= len(row) <= limit:
+            raise ValueError(f"This keyboard row must contain 1–{limit} buttons")
+        serialized.append([button.to_dict() for button in row])
+    return serialized
+
+
 class Keyboard(MaxObject):
     """
     Base keyboard class
@@ -150,7 +178,7 @@ class Keyboard(MaxObject):
         resize: Resize keyboard
     """
     
-    buttons: List[List[Button]] = []
+    buttons: List[List[Button]] = Field(default_factory=list)
     one_time: Optional[bool] = None
     resize: Optional[bool] = None
     
@@ -185,20 +213,12 @@ class Keyboard(MaxObject):
     
     def to_dict(self) -> dict:
         """Convert to API dictionary"""
-        result = {
-            "buttons": [
-                [btn.to_dict() for btn in row]
-                for row in self.buttons
-            ]
-        }
-        
-        if self.one_time is not None:
-            result["one_time"] = self.one_time
-        
-        if self.resize is not None:
-            result["resize"] = self.resize
-        
-        return result
+        # one_time/resize remain local compatibility attributes, not API fields.
+        return {"buttons": _serialize_rows(self.buttons)}
+
+    @model_serializer
+    def _serialize(self):
+        return self.to_dict()
 
 
 class InlineKeyboard(MaxObject):
@@ -208,57 +228,15 @@ class InlineKeyboard(MaxObject):
     Uses 'attachments' format for Max API
     """
 
-    buttons: List[List[Button]] = []
+    buttons: List[List[Button]] = Field(default_factory=list)
 
     def to_dict(self) -> dict:
         """Convert to API attachment format"""
-        def serialize_button(btn: Button) -> dict:
-            """Serialize button according to its type"""
-            btn_type = btn.type.value if hasattr(btn.type, 'value') else str(btn.type)
-            result = {
-                "text": btn.text,
-                "type": btn_type,
-            }
-
-            # Callback buttons need payload.
-            # "intent" is deprecated by Max API (server ignores it, always default)
-            if btn_type in ('callback',):
-                result["payload"] = getattr(btn, 'callback_data', '')
-
-            # Link buttons need url
-            if btn_type == 'link':
-                result["url"] = getattr(btn, 'url', '')
-
-            # Message buttons need query
-            if btn_type == 'message':
-                result["query"] = getattr(btn, 'query', '')
-
-            # Open app buttons need web_app and contact_id
-            if btn_type == 'open_app':
-                result["web_app"] = getattr(btn, 'web_app', '')
-                result["contact_id"] = getattr(btn, 'contact_id', 0)
-                result["payload"] = getattr(btn, 'payload', '')
-
-            # Chat buttons need chat_title and chat_description
-            if btn_type == 'chat':
-                result["chat_title"] = getattr(btn, 'chat_title', '')
-                result["chat_description"] = getattr(btn, 'chat_description', '')
-
-            # Clipboard buttons need payload
-            if btn_type == 'clipboard':
-                result["payload"] = getattr(btn, 'payload', '')
-
-            # request_contact and request_geo_location don't need extra fields
-            # (they work with just text and type)
-
-            return result
-
         return {
             "type": "inline_keyboard",
-            "payload": {
-                "buttons": [
-                    [serialize_button(btn) for btn in row]
-                    for row in self.buttons
-                ]
-            }
+            "payload": {"buttons": _serialize_rows(self.buttons)},
         }
+
+    @model_serializer
+    def _serialize(self):
+        return self.to_dict()

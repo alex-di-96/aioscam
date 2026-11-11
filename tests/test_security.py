@@ -59,7 +59,7 @@ class TestSecurityWebhookAuth:
 
         async def webhook_handler(request):
             if dp._webhook_secret:
-                request_token = request.headers.get("X-Max-Secret-Token")
+                request_token = request.headers.get("X-Max-Bot-Api-Secret")
                 if not request_token or request_token != dp._webhook_secret:
                     return web.json_response(
                         {"ok": False, "error": "Unauthorized"},
@@ -78,7 +78,7 @@ class TestSecurityWebhookAuth:
             resp = await client.post(
                 "/webhook",
                 json={},
-                headers={"X-Max-Secret-Token": "wrong_token"}
+                headers={"X-Max-Bot-Api-Secret": "wrong_token"}
             )
             assert resp.status == 401
 
@@ -86,7 +86,7 @@ class TestSecurityWebhookAuth:
             resp = await client.post(
                 "/webhook",
                 json={"update_id": 1},
-                headers={"X-Max-Secret-Token": secret}
+                headers={"X-Max-Bot-Api-Secret": secret}
             )
             assert resp.status == 200
 

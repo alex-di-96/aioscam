@@ -492,7 +492,7 @@ class TestAiohttpWebhookHandler:
         update_data = {"update_type": "bot_started", "timestamp": 1}
         request = MagicMock()
         request.json = AsyncMock(return_value=update_data)
-        request.headers = {"X-Max-Secret-Token": "my_secret"}
+        request.headers = {"X-Max-Bot-Api-Secret": "my_secret"}
         request.remote = "127.0.0.1"
 
         response = await handler.handle(request)
@@ -503,7 +503,7 @@ class TestAiohttpWebhookHandler:
         handler = self._make_handler(secret="my_secret")
 
         request = MagicMock()
-        request.headers = {"X-Max-Secret-Token": "wrong_secret"}
+        request.headers = {"X-Max-Bot-Api-Secret": "wrong_secret"}
         request.remote = "127.0.0.1"
 
         response = await handler.handle(request)
@@ -524,15 +524,46 @@ class TestAiohttpWebhookHandler:
         assert response.status == 200
 
     @pytest.mark.asyncio
-    async def test_exception_returns_500(self):
+    async def test_handler_exception_returns_500(self):
+        # A failing handler is worth a redelivery: MAX retries on non-200.
         handler = self._make_handler()
+        handler.dispatcher.feed_update = AsyncMock(side_effect=RuntimeError("handler bug"))
         request = MagicMock()
         request.headers = {}
-        request.json = AsyncMock(side_effect=Exception("bad json"))
+        request.json = AsyncMock(return_value={"update_type": "bot_started", "timestamp": 1})
         request.remote = "127.0.0.1"
 
         response = await handler.handle(request)
         assert response.status == 500
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [Exception("bad json"), ["not", "an", "object"]])
+    async def test_malformed_body_returns_400(self, body):
+        # MAX never sends this; it is a scanner or a broken client.
+        handler = self._make_handler()
+        request = MagicMock()
+        request.headers = {}
+        request.json = AsyncMock(side_effect=body) if isinstance(body, Exception) else AsyncMock(return_value=body)
+        request.remote = "127.0.0.1"
+
+        response = await handler.handle(request)
+        assert response.status == 400
+
+    @pytest.mark.asyncio
+    async def test_unparseable_update_is_acknowledged_and_skipped(self):
+        # Retrying an update the framework cannot parse would never succeed;
+        # ten failed deliveries per such update only push the bot towards
+        # automatic unsubscription.
+        handler = self._make_handler()
+        handler.dispatcher.feed_update = AsyncMock()
+        request = MagicMock()
+        request.headers = {}
+        request.json = AsyncMock(return_value={"update_type": "message_created", "message": "not-an-object"})
+        request.remote = "127.0.0.1"
+
+        response = await handler.handle(request)
+        assert response.status == 200
+        handler.dispatcher.feed_update.assert_not_awaited()
 
 
 # ─── Bot.request_contact / Bot.request_location ──────────────────────────────

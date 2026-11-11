@@ -3,7 +3,6 @@ Main Dispatcher
 """
 
 import asyncio
-import inspect
 import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional
@@ -21,6 +20,33 @@ from aioscam.exceptions import DispatcherError
 from aioscam.registry import ChatRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _clip(value: Any, limit: int = 500) -> str:
+    """Shorten a payload for DEBUG logging."""
+    text = value if isinstance(value, str) else repr(value)
+    return text if len(text) <= limit else f"{text[:limit]}… (+{len(text) - limit} chars)"
+
+
+def describe_parse_error(exc: BaseException) -> str:
+    """
+    Describe why an update could not be parsed without quoting the update.
+
+    ``str()`` of a pydantic ValidationError embeds the offending input
+    values — message text, names, phone numbers. Only the error kind and the
+    field paths are safe to put into a production log.
+    """
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            problems = [
+                f"{'.'.join(str(part) for part in item.get('loc', ()))}: {item.get('type')}"
+                for item in errors(include_url=False, include_input=False, include_context=False)
+            ]
+            return f"{type(exc).__name__} ({'; '.join(problems[:5])})"
+        except Exception:
+            pass
+    return type(exc).__name__
 
 
 class Dispatcher(Router):
@@ -47,7 +73,7 @@ class Dispatcher(Router):
         state_guard_hint_func: Optional[Any] = None,
         registry: Optional["ChatRegistry"] = None,
     ):
-        from aioscam.config import get_config
+        from aioscam.config import setup_framework_logging
 
         super().__init__("Dispatcher")
         self.storage = storage or MemoryStorage()
@@ -57,6 +83,15 @@ class Dispatcher(Router):
         self._lock = asyncio.Lock()
         self._webhook_secret: Optional[str] = None
         self._webhook_stop_event: Optional[asyncio.Event] = None
+        # Set by stop_polling(); created inside the running loop by _run_polling.
+        self._polling_stop_event: Optional[asyncio.Event] = None
+        # Strong references to fire-and-forget tasks: the event loop keeps only
+        # weak ones, so an unreferenced task may be garbage-collected mid-flight.
+        self._background_tasks: set = set()
+        # concurrent_updates mode: the last running task per (chat_id, user_id)
+        # and the semaphore bounding how many of them exist at once.
+        self._lanes: Dict[Any, asyncio.Task] = {}
+        self._lane_slots: Optional[asyncio.Semaphore] = None
 
         # StateGuard configuration (customizable)
         # Items: str (exact match) or magic_filter.F expression (startswith/contains/regexp, & | ~)
@@ -65,9 +100,10 @@ class Dispatcher(Router):
         self._guard_allowed_callbacks = state_guard_callbacks or ['action:cancel']
         self._guard_hint_func = state_guard_hint_func  # callable: state_name -> hint text
 
-        # Setup logging based on environment config
-        config = get_config()
-        config.setup_logging("aioscam")
+        # Logging follows AIOSCAM_ENV. This deliberately does not go through
+        # Config(): that class requires MAX_BOT_TOKEN in the environment, while
+        # the token may have been passed directly to Bot(token=...).
+        setup_framework_logging("aioscam")
 
     @staticmethod
     def _command_guard_allowed(command: str, allowed: Iterable) -> bool:
@@ -126,6 +162,8 @@ class Dispatcher(Router):
         Works for both message and callback events.
         For callbacks, user_id comes from callback.user, not message.sender.
         """
+        if isinstance(context, EventContext):
+            return context.chat_id, context.user_id
         chat_id = None
         user_id = None
 
@@ -257,12 +295,11 @@ class Dispatcher(Router):
         """
         last_index: Dict[Any, int] = {}
         for i, update in enumerate(updates):
-            recipient = update.recipient
-            chat_id = getattr(recipient, "chat_id", None) if recipient else None
-            sender = update.sender
-            # User model stores the ID as .id (alias "user_id" in raw API)
-            user_id = getattr(sender, "id", None) if sender else None
-            key = (chat_id, user_id, update.update_type)
+            context = EventContext(update, None)
+            # Callback messages are authored by the bot; the actor is callback.user.
+            key = (context.chat_id, context.user_id, update.update_type)
+            if context.chat_id is None or context.user_id is None:
+                key = (i,)  # Unknown actors must not collapse into one global bucket.
             last_index[key] = i
         keep = set(last_index.values())
         return [u for i, u in enumerate(updates) if i in keep]
@@ -274,16 +311,23 @@ class Dispatcher(Router):
         max_batches: int = 200,
     ) -> List[Update]:
         """
-        Fetch ALL pending updates with timeout=0 until the queue is empty.
+        Fetch available pages from the current marker with timeout=0.
 
-        This replaces the old get_last_marker() skip, which only advanced past
-        the first pending update and silently let the rest through.
+        Without a saved marker MAX returns only the last update, not all history.
+        Stop at an empty page or max_batches; preserve pages already fetched
+        if a subsequent request fails.
         """
         backlog: List[Update] = []
         for _ in range(max_batches):
-            data = await bot.get_updates(
-                marker=self._polling_offset, limit=limit, timeout=0,
-            )
+            try:
+                data = await bot.get_updates(
+                    marker=self._polling_offset, limit=limit, timeout=0,
+                )
+            except Exception:
+                if not backlog:
+                    raise
+                logger.warning("Backlog fetch interrupted; processing %s updates already received", len(backlog))
+                break
             batch = data.get("updates", [])
             marker = data.get("marker")
             if marker is not None:
@@ -296,7 +340,7 @@ class Dispatcher(Router):
                         raw = json.loads(raw)
                     backlog.append(Update(**raw))
                 except Exception as e:
-                    logger.error(f"Error parsing backlog update: {e}")
+                    logger.error(f"Error parsing backlog update: {describe_parse_error(e)}")
         return backlog
 
     async def start_polling(
@@ -306,6 +350,11 @@ class Dispatcher(Router):
         timeout: int = 30,
         limit: int = 100,
         backlog: Optional[str] = None,
+        *,
+        handle_signals: bool = False,
+        concurrent_updates: bool = False,
+        max_concurrent_updates: int = 64,
+        shutdown_timeout: float = 10.0,
     ) -> None:
         """
         Start polling for updates
@@ -323,7 +372,32 @@ class Dispatcher(Router):
                      (chat, user, type). With a registry attached,
                      registry-relevant events are applied to the database
                      in ALL modes before the policy drops anything.
+            handle_signals: Install SIGINT/SIGTERM handlers that stop polling
+                     gracefully (storage and registry are closed). Off by
+                     default so an application that manages its own signal
+                     handling is not overridden. Without it a plain
+                     ``systemctl stop`` kills the process with no cleanup.
+            concurrent_updates: False (default) — a batch is fully processed
+                     before the next long poll; nothing is acknowledged ahead
+                     of processing, but one slow handler (an AI generation, a
+                     big upload) delays every other user. True — updates are
+                     handed to background tasks and polling continues at once;
+                     updates of the same (chat, user) still run strictly in
+                     order. The price: updates that were in flight during a
+                     crash are not re-delivered.
+            max_concurrent_updates: Upper bound on (chat, user) lanes running
+                     at once in concurrent mode; polling waits when it is hit.
+            shutdown_timeout: Seconds to let in-flight concurrent handlers
+                     finish on stop before they are cancelled.
         """
+        if max_concurrent_updates < 1:
+            raise DispatcherError("max_concurrent_updates must be at least 1")
+        policy = backlog if backlog is not None else ("skip" if skip_updates else "process")
+        if policy not in ("skip", "process", "collapse"):
+            raise DispatcherError(
+                f"Unknown backlog policy: {policy!r}",
+                hint='use "skip", "process" or "collapse"',
+            )
         async with self._lock:
             if self._running:
                 raise DispatcherError(
@@ -332,21 +406,88 @@ class Dispatcher(Router):
                 )
             self._running = True
 
-        logger.info("Starting polling...")
+        # Created here, inside the running loop (Python 3.9 binds an Event to
+        # the loop that is current at construction time).
+        self._polling_stop_event = asyncio.Event()
+        self._lane_slots = asyncio.Semaphore(max_concurrent_updates) if concurrent_updates else None
+        remove_signal_handlers = self._install_signal_handlers() if handle_signals else None
 
-        # Auto-branding: append [Powered by AioScam vX.Y.Z] to bot description
-        if getattr(bot, 'auto_brand', True):
+        try:
+            await self._run_polling(bot, timeout, limit, policy)
+        finally:
+            if remove_signal_handlers is not None:
+                remove_signal_handlers()
+            async with self._lock:
+                self._running = False
+            # Handlers still running in concurrent mode use the storage and
+            # the registry: let them finish (or cancel them) before closing.
+            await self._drain_lanes(shutdown_timeout)
+            self._lane_slots = None
+            await self.storage.close()
+            if self.registry is not None:
+                await self.registry.close()
+
+    def _install_signal_handlers(self):
+        """Stop polling on SIGINT/SIGTERM; returns a callable that uninstalls."""
+        import signal
+
+        loop = asyncio.get_running_loop()
+        installed = []
+
+        def _on_signal():
+            logger.info("Shutdown signal received, stopping polling...")
+            self._request_stop()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                updated = await bot._ensure_branding()
-                if updated:
-                    logger.info("Bot description branded with AioScam version tag")
-            except Exception as e:
-                logger.debug(f"Auto-branding skipped: {e}")
+                loop.add_signal_handler(sig, _on_signal)
+                installed.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                # Windows event loops, or not the main thread.
+                pass
+
+        def _remove():
+            for sig in installed:
+                try:
+                    loop.remove_signal_handler(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+
+        return _remove
+
+    def _request_stop(self) -> None:
+        """Ask the polling loop to exit now, interrupting a pending long poll."""
+        self._running = False
+        if self._polling_stop_event is not None:
+            self._polling_stop_event.set()
+
+    def _spawn_background(self, coro) -> None:
+        """Start a fire-and-forget task and keep it referenced until it ends."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _drain_lanes(self, timeout: float) -> None:
+        """Wait for concurrent handlers; cancel whatever outlives the timeout."""
+        pending = [task for task in self._lanes.values() if not task.done()]
+        if not pending:
+            return
+        logger.info(f"Waiting for {len(pending)} in-flight update handlers...")
+        _, not_done = await asyncio.wait(pending, timeout=timeout)
+        for task in not_done:
+            task.cancel()
+        if not_done:
+            logger.warning(f"Cancelled {len(not_done)} update handlers after {timeout}s shutdown timeout")
+            await asyncio.gather(*not_done, return_exceptions=True)
+        self._lanes.clear()
+
+    async def _run_polling(self, bot: Bot, timeout: int, limit: int, policy: str) -> None:
+        logger.info("Starting polling...")
 
         # Telemetry: fire-and-forget anonymous usage ping (independent of auto_brand)
         if getattr(bot, 'auto_telemetry', True):
             try:
-                asyncio.create_task(bot._send_telemetry("polling_start"))
+                self._spawn_background(bot._send_telemetry("polling_start"))
             except TypeError:
                 pass
 
@@ -370,13 +511,6 @@ class Dispatcher(Router):
             logger.warning(f"Failed to check/delete webhook: {e}")
         
         # ── Backlog phase ────────────────────────────────────────────────
-        policy = backlog or ("skip" if skip_updates else "process")
-        if policy not in ("skip", "process", "collapse"):
-            raise DispatcherError(
-                f"Unknown backlog policy: {policy!r}",
-                hint='use "skip", "process" or "collapse"',
-            )
-
         if self.registry is not None:
             await self.registry.start()
             # Resume from the persisted marker so downtime events are
@@ -414,8 +548,7 @@ class Dispatcher(Router):
             else:
                 logger.info(f"Backlog: processing all {len(pending)} pending updates")
 
-            for update in pending:
-                asyncio.create_task(self._process_update(bot, update))
+            await self._process_batch(bot, pending, apply_registry=False)
 
         if self.registry is not None and self._polling_offset is not None:
             try:
@@ -426,15 +559,30 @@ class Dispatcher(Router):
 
         retry_count = 0
         max_retry_delay = 30
-        
+        stop_event = self._polling_stop_event or asyncio.Event()
+        # One waiter for the whole loop: it completes when stop is requested.
+        stop_waiter = asyncio.ensure_future(stop_event.wait())
+
         try:
             while self._running:
                 try:
-                    updates_data = await bot.get_updates(
+                    # Race the long poll against the stop request, so that
+                    # stop_polling() returns promptly instead of after up to
+                    # `timeout` seconds of an idle long poll.
+                    request = asyncio.ensure_future(bot.get_updates(
                         marker=self._polling_offset,
                         limit=limit,
                         timeout=timeout,
-                    )
+                    ))
+                    try:
+                        await asyncio.wait({request, stop_waiter}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        if not request.done():
+                            request.cancel()
+                            await asyncio.gather(request, return_exceptions=True)
+                    if request.cancelled():
+                        break  # stop was requested while the long poll was idle
+                    updates_data = request.result()
 
                     # Extract updates and marker from response
                     updates_response = updates_data.get("updates", [])
@@ -446,24 +594,37 @@ class Dispatcher(Router):
                     if updates_response:
                         logger.info(f"Received {len(updates_response)} updates")
 
+                        batch = []
                         for update_data in updates_response:
                             try:
                                 # Handle string updates
                                 if isinstance(update_data, str):
                                     update_data = json.loads(update_data)
 
-                                logger.info(f"Raw update data: {update_data}")
+                                # DEBUG only and clipped: an update carries message
+                                # texts, names and contacts (personal data).
+                                if logger.isEnabledFor(logging.DEBUG):
+                                    logger.debug("Raw update data: %s", _clip(update_data))
 
                                 update = Update(**update_data)
-                                if self.registry is not None:
-                                    await self.registry.apply_update(update)
-                                # Process updates in parallel to avoid blocking the loop
-                                asyncio.create_task(self._process_update(bot, update))
+                                batch.append(update)
                             except Exception as e:
-                                logger.error(f"Error processing single update: {e}", exc_info=True)
-                                logger.error(f"Problematic update data: {update_data}")
+                                update_type = update_data.get("update_type") if isinstance(update_data, dict) else None
+                                logger.error(
+                                    f"Skipping an update that could not be parsed "
+                                    f"(type={update_type!r}): {describe_parse_error(e)}"
+                                )
+                                # Full detail, including the payload, only at DEBUG.
+                                logger.debug("Problematic update data: %s", _clip(update_data), exc_info=True)
                                 # Continue processing other updates
                                 continue
+                        if self._lane_slots is not None:
+                            # Concurrent mode: hand over and keep polling.
+                            await self._spawn_batch(bot, batch)
+                        else:
+                            # Complete this batch before acknowledging its marker or
+                            # closing storage. Independent users still run concurrently.
+                            await self._process_batch(bot, batch)
 
                     # Update marker from API response (not from update body!)
                     if api_marker is not None:
@@ -473,28 +634,86 @@ class Dispatcher(Router):
                                 await self.registry.set_marker(api_marker)
                             except Exception as e:
                                 logger.warning(f"Failed to persist marker: {e}")
-                    
+
                 except Exception as e:
                     retry_count += 1
                     logger.error(f"Error in polling loop (retry {retry_count}): {e}")
-                    
-                    # Exponential backoff
+
+                    # Exponential backoff, interruptible by stop_polling()
                     delay = min(2 ** retry_count, max_retry_delay)
                     logger.info(f"Retrying in {delay} seconds...")
-                    await asyncio.sleep(delay)
-        
+                    try:
+                        await asyncio.wait_for(asyncio.shield(stop_waiter), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
+
         except KeyboardInterrupt:
             logger.info("Polling stopped by user")
         finally:
-            async with self._lock:
-                self._running = False
-            await self.storage.close()
+            stop_waiter.cancel()
+
+    async def _process_batch(self, bot: Bot, updates: List[Update], apply_registry: bool = True) -> None:
+        groups: Dict[Any, List[Update]] = {}
+        for update in updates:
+            if apply_registry and self.registry is not None:
+                await self.registry.apply_update(update)
+            context = EventContext(update, bot)
+            groups.setdefault((context.chat_id, context.user_id), []).append(update)
+
+        async def process_group(group):
+            for update in group:
+                await self._process_update(bot, update)
+
+        await asyncio.gather(*(process_group(group) for group in groups.values()))
+
+    async def _spawn_batch(self, bot: Bot, updates: List[Update]) -> None:
+        """
+        Concurrent mode: start (or extend) one lane per (chat_id, user_id).
+
+        A lane runs its updates one after another and starts only after the
+        previous lane of the same key has finished, so a user's messages are
+        never processed out of order even across batches. Different users run
+        in parallel, bounded by the lane semaphore.
+        """
+        groups: Dict[Any, List[Update]] = {}
+        for update in updates:
             if self.registry is not None:
-                await self.registry.close()
+                await self.registry.apply_update(update)
+            context = EventContext(update, bot)
+            groups.setdefault((context.chat_id, context.user_id), []).append(update)
+
+        for key, group in groups.items():
+            await self._lane_slots.acquire()  # backpressure on the polling loop
+            self._lanes[key] = asyncio.create_task(
+                self._run_lane(bot, key, group, self._lanes.get(key), self._lane_slots)
+            )
+
+    async def _run_lane(self, bot: Bot, key: Any, group: List[Update], previous, slots) -> None:
+        try:
+            if previous is not None:
+                await asyncio.wait({previous})  # never raises; just orders the lanes
+            for update in group:
+                await self._process_update(bot, update)
+        finally:
+            slots.release()
+            if self._lanes.get(key) is asyncio.current_task():
+                del self._lanes[key]
+
+    async def feed_update(self, bot: Bot, update: Update) -> None:
+        """Ingest a webhook update; propagate handler errors so delivery can retry."""
+        if self.registry is not None:
+            await self.registry.apply_update(update)
+        await self._process_update(bot, update, raise_errors=True)
     
     async def stop_polling(self) -> None:
-        """Stop polling"""
-        self._running = False
+        """
+        Stop polling.
+
+        A long poll that is waiting for updates is interrupted, so
+        ``start_polling()`` returns promptly; a batch that is already being
+        processed is allowed to finish first.
+        """
+        self._request_stop()
 
     def stop_webhook(self) -> None:
         """
@@ -506,7 +725,7 @@ class Dispatcher(Router):
         if hasattr(self, "_webhook_stop_event") and self._webhook_stop_event:
             self._webhook_stop_event.set()
 
-    async def _process_update(self, bot: Bot, update: Update) -> None:
+    async def _process_update(self, bot: Bot, update: Update, *, raise_errors: bool = False) -> None:
         """
         Process single update
 
@@ -519,7 +738,11 @@ class Dispatcher(Router):
             event = update.event
 
             if not event_type or not event:
-                logger.warning(f"Unknown update type: {update}")
+                # Field names only: the repr of an update contains its content.
+                logger.warning(
+                    "Update without update_type ignored (fields: %s)",
+                    sorted(getattr(update, "model_fields_set", ())),
+                )
                 return
 
             # Create event context with shared data dict
@@ -538,14 +761,12 @@ class Dispatcher(Router):
             elif event_type == "message_removed":
                 await self.process_event('message_removed', context)
             else:
-                # Try to process as a generic event
-                try:
-                    await self.process_event(event_type, context)
-                except Exception as e:
-                    logger.warning(f"No handler for event type: {event_type}")
+                await self.process_event(event_type, context)
         
         except Exception as e:
             logger.error(f"Error processing update: {e}", exc_info=True)
+            if raise_errors:
+                raise
     
     async def handle_webhook(
         self,
@@ -566,24 +787,16 @@ class Dispatcher(Router):
             host: Server host
             port: Server port
             path: Webhook path
-            secret_token: Secret token — validated via X-Max-Secret-Token header
+            secret_token: Secret token — validated via X-Max-Bot-Api-Secret header
         """
         import signal
         from aiohttp import web
-
-        # Auto-branding: append [Powered by AioScam vX.Y.Z] to bot description
-        if getattr(bot, 'auto_brand', True):
-            try:
-                updated = await bot._ensure_branding()
-                if updated:
-                    logger.info("Bot description branded with AioScam version tag")
-            except Exception as e:
-                logger.debug(f"Auto-branding skipped: {e}")
+        from aioscam.webhook.aiohttp import AiohttpWebhookHandler
 
         # Telemetry: fire-and-forget anonymous usage ping (independent of auto_brand)
         if getattr(bot, 'auto_telemetry', True):
             try:
-                asyncio.create_task(bot._send_telemetry("webhook_start"))
+                self._spawn_background(bot._send_telemetry("webhook_start"))
             except TypeError:
                 pass
 
@@ -594,30 +807,8 @@ class Dispatcher(Router):
         self._webhook_stop_event = asyncio.Event()
         app = web.Application()
 
-        async def webhook_handler(request):
-            # Validate secret token if provided
-            if self._webhook_secret:
-                incoming = request.headers.get("X-Max-Secret-Token", "")
-                if incoming != self._webhook_secret:
-                    logger.warning(
-                        f"Webhook rejected: invalid X-Max-Secret-Token (from {request.remote})"
-                    )
-                    return web.json_response(
-                        {"ok": False, "error": "Unauthorized"}, status=401
-                    )
-            try:
-                data = await request.json()
-                update = Update(**data)
-                if self.registry is not None:
-                    asyncio.create_task(self.registry.apply_update(update))
-                # Process update in parallel to avoid blocking the webhook response
-                asyncio.create_task(self._process_update(bot, update))
-                return web.json_response({"ok": True})
-            except Exception as e:
-                logger.error(f"Webhook error: {e}")
-                return web.json_response({"ok": False, "error": "Internal error"}, status=500)
-
-        app.router.add_post(path, webhook_handler)
+        webhook_handler = AiohttpWebhookHandler(bot, self, path=path, secret_token=secret_token)
+        app.router.add_post(path, webhook_handler.handle)
 
         runner = web.AppRunner(app)
         await runner.setup()
@@ -647,9 +838,14 @@ class Dispatcher(Router):
                 except (NotImplementedError, RuntimeError):
                     pass
             await runner.cleanup()
+            await self.storage.close()
+            if self.registry is not None:
+                await self.registry.close()
             logger.info("Webhook server stopped")
     
     async def shutdown(self) -> None:
         """Shutdown dispatcher and close resources"""
         await self.stop_polling()
         await self.storage.close()
+        if self.registry is not None:
+            await self.registry.close()

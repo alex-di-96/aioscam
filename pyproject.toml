@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aioscam"
-version = "0.2.2"
+version = "0.3.0"
 description = "Async framework for Max messenger bots (aiogram-style)"
 readme = "README.md"
 license = {text = "PolyForm-Noncommercial-1.0.0"}
@@ -35,6 +35,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ai = [
+    "openai>=1.68.0,<3",
+]
 fastapi = [
     "fastapi>=0.100.0",
     "uvicorn>=0.23.0",
@@ -57,7 +60,7 @@ dev = [
     "coverage>=7.0.0",
 ]
 all = [
-    "aioscam[fastapi,litestar,dev,docs]",
+    "aioscam[ai,fastapi,litestar,dev,docs]",
 ]
 
 [project.urls]
@@ -79,6 +82,8 @@ asyncio_mode = "auto"
 [tool.ruff]
 target-version = "py39"
 line-length = 120
+
+[tool.ruff.lint]
 select = [
     "E",  # pycodestyle errors
     "W",  # pycodestyle warnings

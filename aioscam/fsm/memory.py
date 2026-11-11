@@ -2,6 +2,7 @@
 In-memory storage for FSM
 """
 
+from copy import deepcopy
 from typing import Any, Dict, Optional
 
 from aioscam.fsm.storage import BaseStorage
@@ -37,12 +38,12 @@ class MemoryStorage(BaseStorage):
     async def get_data(self, chat_id: int, user_id: Optional[int] = None) -> Dict[str, Any]:
         """Get stored data"""
         key = self._get_key(chat_id, user_id)
-        return self._data.get(key, {})
+        return deepcopy(self._data.get(key, {}))
     
     async def set_data(self, chat_id: int, data: Dict[str, Any], user_id: Optional[int] = None) -> None:
         """Set stored data"""
         key = self._get_key(chat_id, user_id)
-        self._data[key] = data
+        self._data[key] = deepcopy(data)
     
     async def update_data(
         self,
@@ -53,9 +54,9 @@ class MemoryStorage(BaseStorage):
         """Update stored data"""
         key = self._get_key(chat_id, user_id)
         current = self._data.get(key, {})
-        current.update(data)
+        current.update(deepcopy(data))
         self._data[key] = current
-        return current
+        return deepcopy(current)
     
     async def close(self) -> None:
         """Close storage"""

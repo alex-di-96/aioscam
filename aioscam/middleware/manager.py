@@ -2,9 +2,38 @@
 Middleware manager
 """
 
+import asyncio
+from collections.abc import Coroutine
 from typing import Any, Callable, List
 
 from aioscam.middleware.base import BaseMiddleware
+
+
+class _NextStep(Coroutine):
+    """Track consumption while remaining usable with await/gather/create_task."""
+
+    def __init__(self, handler, event):
+        self.task = asyncio.ensure_future(handler(event))
+        self.awaited = False
+        self._iterator = None
+
+    def __await__(self):
+        self.awaited = True
+        return self.task.__await__()
+
+    def send(self, value):
+        if self._iterator is None:
+            self._iterator = self.__await__()
+        return self._iterator.send(value)
+
+    def throw(self, *args):
+        if self._iterator is None:
+            self._iterator = self.__await__()
+        return self._iterator.throw(*args)
+
+    def close(self):
+        if self._iterator is not None:
+            self._iterator.close()
 
 
 class MiddlewareManager:
@@ -49,7 +78,39 @@ class MiddlewareManager:
                 middleware = self.middlewares[index]
                 
                 async def chain(event):
-                    return await middleware(event, next_handler)
+                    step = None
+
+                    def call_next(next_event):
+                        nonlocal step
+                        if step is not None:
+                            raise RuntimeError("Middleware must not call the next handler more than once")
+                        step = _NextStep(next_handler, next_event)
+                        return step
+
+                    try:
+                        result = await middleware(event, call_next)
+                        if step is not None and (not step.awaited or not step.task.done()):
+                            downstream = await step.task
+                            return downstream if result is None or result is step else result
+                        if (
+                            step is not None
+                            and result is None
+                            and not step.task.cancelled()
+                            and step.task.exception() is None
+                        ):
+                            # The middleware awaited the next step but did not
+                            # return its result ("await handler(event)" without
+                            # "return"). Pass the downstream result through:
+                            # routers rely on it to tell "handled" from
+                            # "no handler matched", and losing it stopped the
+                            # search before sibling routers were tried.
+                            return step.task.result()
+                        return result
+                    except BaseException:
+                        if step is not None:
+                            step.task.cancel()
+                            await asyncio.gather(step.task, return_exceptions=True)
+                        raise
                 
                 return chain
         

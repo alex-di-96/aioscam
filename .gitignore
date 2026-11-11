@@ -125,3 +125,10 @@ docs/MAX_API_CHEATSHEET.md
 # Server credentials — local only, never commit/push (not even to private remote)
 Alt_Srv/
 Alt_Srv_Acs/
+
+# Bot-local database of the framework (chat registry, polls, WebApp sessions)
+.aioscam/
+
+# Local tool output that may contain captured page data (console logs, snapshots)
+.playwright-cli/
+.goutputstream-*

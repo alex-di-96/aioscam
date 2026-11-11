@@ -10,6 +10,7 @@ class ApiPath(str, Enum):
     
     # Bot info
     GET_ME = "/me"
+    SET_COMMANDS = "/me/commands"
     GET_ME_FROM_CHAT = "/me"
     
     # Messages

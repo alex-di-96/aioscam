@@ -41,16 +41,19 @@ Usage:
                           visibility="pub", creator_id=admin_id)
 """
 
+import asyncio
 import json
 import logging
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+from weakref import WeakValueDictionary
 
 from aioscam.db import DEFAULT_DB_PATH, Database
 from aioscam.filters import Command, F
 from aioscam.i18n import I18n
+from aioscam.utils.formatting import PLAIN
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +114,8 @@ class PollManager:
         # Shared bot database — same file as ChatRegistry unless overridden
         self._db = Database.open(path)
         self._started = False
+        self._released = False
+        self._refresh_locks = WeakValueDictionary()
         self._i18n = i18n or I18n(path=str(_LOCALES_DIR), default_locale=default_locale)
 
     # ==================== lifecycle / db ====================
@@ -118,11 +123,17 @@ class PollManager:
     async def start(self) -> None:
         if self._started:
             return
+        if self._released:
+            self._db = Database.open(self._db.path)
+            self._released = False
         await self._db.executescript(_SCHEMA)
         self._started = True
         logger.info(f"PollManager started: {self._db.path}")
 
     async def close(self) -> None:
+        if self._released:
+            return
+        self._released = True
         await self._db.close()
         self._started = False
 
@@ -347,6 +358,11 @@ class PollManager:
             user_id=user_id,
             text=text,
             inline_keyboard=keyboard,
+            # The question, the options and (in pub polls) voter names are
+            # written by users. Sent as plain text, their "*", "_" or
+            # "<a href>" cannot turn into markup or links under the bot's name
+            # when the bot has a default parse_mode.
+            format=PLAIN,
         )
         mid = None
         if isinstance(result, dict):
@@ -390,6 +406,14 @@ class PollManager:
             await notify(self._t(event, "poll_not_found"))
             return
 
+        # A poll belongs to the chat it was posted in. A button press arriving
+        # from any other chat (a copied or relayed message) must not vote,
+        # close the poll or read its results.
+        event_chat = getattr(event, "chat_id", None)
+        if isinstance(event_chat, (int, str)) and str(event_chat) != str(poll["chat_id"]):
+            await notify(self._t(event, "poll_not_found"))
+            return
+
         # Control buttons work on open AND closed polls
         if action == "res":
             if poll["creator_id"] is not None and user_id == poll["creator_id"]:
@@ -410,67 +434,63 @@ class PollManager:
         except ValueError:
             return
 
-        if poll["closed"]:
-            await notify(self._t(event, "poll_closed"))
-            return
-        options = poll["options"]
-        if not 0 <= option_idx < len(options):
-            await notify(self._t(event, "poll_invalid_option"))
-            return
         user_name = self._display_name(getattr(event, "from_user", None))
-
-        existing = await self._execute(
-            "SELECT option_idx FROM votes WHERE poll_id=? AND user_id=?",
-            (poll_id, user_id),
-        )
-        chosen = {row["option_idx"] for row in existing}
-
-        if poll["quiz_correct"] is not None:
-            # Quiz: one answer, forever
-            if chosen:
-                await notify(self._t(event, "poll_already_answered"))
-                return
-            await self._execute(
-                "INSERT INTO votes (poll_id, user_id, option_idx, user_name, voted_at) VALUES (?,?,?,?,?)",
-                (poll_id, user_id, option_idx, user_name, time.time()),
-            )
-            correct = poll["quiz_correct"]
-            if option_idx == correct:
-                await notify(self._t(event, "poll_quiz_correct"))
-            else:
-                note = self._t(event, "poll_quiz_wrong", answer=options[correct])
-                if poll["explanation"]:
-                    note += f"\n{poll['explanation']}"
-                await notify(note)
-        elif poll["multiple"]:
-            # Multiple choice: toggle
-            if option_idx in chosen:
-                await self._execute(
-                    "DELETE FROM votes WHERE poll_id=? AND user_id=? AND option_idx=?",
-                    (poll_id, user_id, option_idx),
-                )
-                await notify(self._t(event, "poll_vote_retracted"))
-            else:
-                await self._execute(
-                    "INSERT INTO votes (poll_id, user_id, option_idx, user_name, voted_at) VALUES (?,?,?,?,?)",
-                    (poll_id, user_id, option_idx, user_name, time.time()),
-                )
-                await notify(self._t(event, "poll_vote_counted"))
+        outcome, poll = await self._record_vote(poll_id, user_id, option_idx, user_name)
+        if outcome == "poll_quiz_wrong":
+            note = self._t(event, outcome, answer=poll["options"][poll["quiz_correct"]])
+            if poll["explanation"]:
+                note += f"\n{poll['explanation']}"
+            await notify(note)
         else:
-            # Single choice: move the vote
-            if chosen == {option_idx}:
-                await notify(self._t(event, "poll_already_voted_option"))
-                return
-            await self._execute(
-                "DELETE FROM votes WHERE poll_id=? AND user_id=?", (poll_id, user_id),
-            )
-            await self._execute(
+            await notify(self._t(event, outcome))
+
+        if outcome in {"poll_vote_counted", "poll_vote_retracted", "poll_quiz_correct", "poll_quiz_wrong"}:
+            await self._refresh_message(event.bot, poll_id)
+
+    async def _record_vote(self, poll_id, user_id, option_idx, user_name):
+        """Check closed/previous-answer state and write the vote in one transaction."""
+        if not self._started:
+            await self.start()
+
+        def _vote(conn):
+            row = conn.execute("SELECT * FROM polls WHERE poll_id=?", (poll_id,)).fetchone()
+            if row is None:
+                return "poll_not_found", None
+            poll = dict(row)
+            poll["options"] = json.loads(poll["options"])
+            if poll["closed"]:
+                return "poll_closed", poll
+            if not 0 <= option_idx < len(poll["options"]):
+                return "poll_invalid_option", poll
+
+            chosen = {row["option_idx"] for row in conn.execute(
+                "SELECT option_idx FROM votes WHERE poll_id=? AND user_id=?", (poll_id, user_id),
+            )}
+            if poll["quiz_correct"] is not None:
+                if chosen:
+                    return "poll_already_answered", poll
+                outcome = "poll_quiz_correct" if option_idx == poll["quiz_correct"] else "poll_quiz_wrong"
+            elif poll["multiple"]:
+                if option_idx in chosen:
+                    conn.execute(
+                        "DELETE FROM votes WHERE poll_id=? AND user_id=? AND option_idx=?",
+                        (poll_id, user_id, option_idx),
+                    )
+                    return "poll_vote_retracted", poll
+                outcome = "poll_vote_counted"
+            else:
+                if chosen == {option_idx}:
+                    return "poll_already_voted_option", poll
+                conn.execute("DELETE FROM votes WHERE poll_id=? AND user_id=?", (poll_id, user_id))
+                outcome = "poll_vote_counted"
+
+            conn.execute(
                 "INSERT INTO votes (poll_id, user_id, option_idx, user_name, voted_at) VALUES (?,?,?,?,?)",
                 (poll_id, user_id, option_idx, user_name, time.time()),
             )
-            await notify(self._t(event, "poll_vote_counted"))
+            return outcome, poll
 
-        await self._refresh_message(event.bot, poll_id)
+        return await self._db.transaction(_vote)
 
     # ==================== results / closing ====================
 
@@ -519,6 +539,13 @@ class PollManager:
         return {row["option_idx"]: row["n"] for row in rows}
 
     async def _refresh_message(self, bot: Any, poll_id: str) -> None:
+        # Serialize read + HTTP edit so a slow old edit cannot restore stale
+        # counts or reopen the keyboard after close_poll(). Idle locks expire.
+        lock = self._refresh_locks.setdefault(poll_id, asyncio.Lock())
+        async with lock:
+            await self._refresh_message_locked(bot, poll_id)
+
+    async def _refresh_message_locked(self, bot: Any, poll_id: str) -> None:
         poll = await self._get_poll(poll_id)
         if poll is None or not poll.get("mid"):
             return
@@ -531,6 +558,7 @@ class PollManager:
                 message_id=poll["mid"],
                 text=text,
                 keyboard=keyboard,
+                format=PLAIN,  # user-written content, see _send()
             )
         except Exception as e:
             logger.warning(f"Poll message refresh failed ({poll_id}): {e}")

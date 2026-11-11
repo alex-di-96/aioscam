@@ -18,13 +18,15 @@ Usage:
 
 import asyncio
 import logging
+import os
 import sqlite3
 from pathlib import Path
-from typing import Dict, Optional, Union
+from typing import Callable, Dict, Optional, TypeVar, Union
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = ".aioscam/bot.db"
+T = TypeVar("T")
 
 
 class Database:
@@ -55,7 +57,7 @@ class Database:
             key = str(Path(path).resolve())
             db = cls._instances.get(key)
             if db is None:
-                db = cls(path)
+                db = cls(key)
                 cls._instances[key] = db
         db._refs += 1
         return db
@@ -66,52 +68,113 @@ class Database:
 
     async def start(self) -> None:
         """Open the connection (idempotent, creates parent dirs)."""
-        if self._conn is not None:
-            return
-        await asyncio.to_thread(self._open)
-        logger.info(f"Database opened: {self._path}")
+        await self._run_locked(self._open)
 
     def _open(self) -> None:
+        if self._conn is not None:
+            return
         if str(self._path) != ":memory:":
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._create_private(self._path)
         conn = sqlite3.connect(str(self._path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         self._conn = conn
+        logger.info(f"Database opened: {self._path}")
+
+    @staticmethod
+    def _create_private(path: Path) -> None:
+        """
+        Create a new database file (and its directory) readable by the owner only.
+
+        The bot database holds chat ids, poll votes with voter names and the
+        polling marker. With the usual umask a new file is world-readable.
+        Only things created here are restricted — an existing directory or
+        file keeps the permissions its administrator gave it.
+        """
+        parent = path.parent
+        if not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        if not path.exists():
+            try:
+                os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            except FileExistsError:
+                pass  # created by a concurrent opener
+            except OSError:
+                pass  # e.g. a filesystem without POSIX modes; sqlite will create it
+
+    async def _run_locked(self, operation: Callable[[], T]) -> T:
+        """Keep the connection locked until its worker finishes, even on cancellation."""
+        async with self._lock:
+            worker = asyncio.create_task(asyncio.to_thread(operation))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # Cancelling to_thread does not stop the SQLite operation. Do not
+                # let another coroutine use/close its connection in the meantime.
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not worker.cancelled():
+                    worker.exception()
+                raise
 
     async def close(self) -> None:
         """Release one reference; the connection closes with the last one."""
         if self._refs > 0:
             self._refs -= 1
-        if self._refs > 0 or self._conn is None:
+        if self._refs > 0:
             return
-        await asyncio.to_thread(self._conn.close)
-        self._conn = None
         key = str(self._path.resolve()) if str(self._path) != ":memory:" else None
         if key and self._instances.get(key) is self:
             del self._instances[key]
 
+        def _close():
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+        await self._run_locked(_close)
+
     async def executescript(self, script: str) -> None:
         """Run a DDL script (component schema setup)."""
-        if self._conn is None:
-            await self.start()
-
         def _run():
+            self._open()
             self._conn.executescript(script)
             self._conn.commit()
 
-        async with self._lock:
-            await asyncio.to_thread(_run)
+        await self._run_locked(_run)
 
     async def execute(self, sql: str, params: tuple = ()) -> list:
         """Run one statement, commit, return fetched rows."""
-        if self._conn is None:
-            await self.start()
-
         def _run():
-            cur = self._conn.execute(sql, params)
-            rows = cur.fetchall()
-            self._conn.commit()
-            return rows
+            self._open()
+            with self._conn:
+                return self._conn.execute(sql, params).fetchall()
 
-        async with self._lock:
-            return await asyncio.to_thread(_run)
+        return await self._run_locked(_run)
+
+    async def transaction(self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        """Run a synchronous callback atomically; roll back if it fails.
+
+        BEGIN IMMEDIATE serializes writers even across different processes.
+        The callback must use the supplied connection without committing itself.
+        """
+        def _run():
+            self._open()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = operation(self._conn)
+                self._conn.commit()
+                return result
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+        return await self._run_locked(_run)

@@ -7,7 +7,9 @@ from enum import Enum
 
 class ChatType(str, Enum):
     """Types of chats"""
-    
+    CHAT = "chat"
+    DIALOG = "dialog"
+    # Legacy names/values remain accepted for existing applications.
     PRIVATE = "private"
     GROUP = "group"
     SUPERGROUP = "supergroup"
@@ -18,6 +20,9 @@ class ChatStatus(str, Enum):
     """Chat status"""
     
     ACTIVE = "active"
+    REMOVED = "removed"
+    LEFT = "left"
+    CLOSED = "closed"
     ARCHIVED = "archived"
     DELETED = "deleted"
 

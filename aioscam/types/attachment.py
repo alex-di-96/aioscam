@@ -2,8 +2,13 @@
 Attachment types
 """
 
+import base64
+import hashlib
+import hmac
 import os
-from typing import Optional
+import re
+from typing import Any, Dict, Optional, Union
+from pydantic import field_validator
 from aioscam.types.base import MaxObject
 from aioscam.enums import AttachmentType
 from aioscam.enums.upload import UploadType
@@ -95,8 +100,16 @@ class Attachment(MaxObject):
     Base attachment class (incoming from events)
     """
 
-    type: AttachmentType
+    type: Union[AttachmentType, str]
     payload: Optional[dict] = None
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def _known_type(cls, value):
+        try:
+            return AttachmentType(value)
+        except ValueError:
+            return value  # Preserve future attachment types instead of dropping an update.
 
     def get_url(self) -> Optional[str]:
         """URL for download (from attachment payload)"""
@@ -134,7 +147,15 @@ class Video(Attachment):
     width: Optional[int] = None
     height: Optional[int] = None
     duration: Optional[int] = None
-    thumbnail: Optional[str] = None
+    thumbnail: Optional[Union[str, dict]] = None
+    # "video" or "video_message" (a recorded round/video message). Present in
+    # the official Go SDK since v2.4.6; not yet in the public docs, so treat
+    # it as optional and do not send it.
+    video_type: Optional[str] = None
+
+    @property
+    def is_video_message(self) -> bool:
+        return self.video_type == "video_message"
 
     def get_best_url(self) -> Optional[str]:
         """Return highest resolution URL available"""
@@ -163,7 +184,7 @@ class File(Attachment):
 
 class Sticker(Attachment):
     """
-    Sticker attachment (incoming only — bots cannot send stickers).
+    Sticker attachment. Outgoing stickers use a payload with their code.
 
     Payload: {url: str, code: str}
     """
@@ -178,8 +199,107 @@ class Sticker(Attachment):
 
 
 class Contact(Attachment):
-    """Contact attachment (incoming)"""
+    """
+    Contact attachment (incoming).
+
+    Payload: ``{"vcf_info": "<vCard>", "max_info": {<user>}, "hash": "<hex>"}``.
+
+    A contact proves a phone number only when it was sent with a
+    ``request_contact`` button: only then MAX adds ``hash``, which equals
+    ``HMAC-SHA256(bot_token, vcf_info)``. A contact attached through 📎 or
+    forwarded from the phone book has no hash and may contain anyone's number.
+    Always call :meth:`verify` before binding a phone number to an account::
+
+        contact = next(a for a in event.message.attachments if isinstance(a, Contact))
+        if not contact.verify(bot.token, sender_id=event.user_id):
+            await event.answer("Поделитесь своим номером кнопкой ниже")
+            return
+        phone = contact.phone
+    """
     type: AttachmentType = AttachmentType.CONTACT
+
+    def _payload_value(self, key: str) -> Any:
+        return self.payload.get(key) if isinstance(self.payload, dict) else None
+
+    @property
+    def vcf_info(self) -> Optional[str]:
+        """The raw vCard text."""
+        value = self._payload_value("vcf_info")
+        return value if isinstance(value, str) else None
+
+    @property
+    def max_info(self) -> Optional[Dict[str, Any]]:
+        """The MAX user the contact refers to (legacy field name: tam_info)."""
+        value = self._payload_value("max_info") or self._payload_value("tam_info")
+        return value if isinstance(value, dict) else None
+
+    @property
+    def contact_hash(self) -> Optional[str]:
+        """Signature added by MAX to contacts shared with ``request_contact``."""
+        value = self._payload_value("hash")
+        return value if isinstance(value, str) and value else None
+
+    @property
+    def user_id(self) -> Optional[int]:
+        """ID of the MAX user the contact refers to, when present."""
+        info = self.max_info or {}
+        value = info.get("user_id", info.get("id"))
+        return value if isinstance(value, int) else None
+
+    @property
+    def phone(self) -> Optional[str]:
+        """Digits of the first ``TEL`` line of the vCard (no ``+``)."""
+        match = re.search(r"^TEL[^:\r\n]*:(.+)$", self.vcf_info or "", re.MULTILINE | re.IGNORECASE)
+        if not match:
+            return None
+        digits = re.sub(r"\D", "", match.group(1))
+        return digits or None
+
+    @property
+    def full_name(self) -> Optional[str]:
+        """The ``FN`` (formatted name) line of the vCard."""
+        match = re.search(r"^FN[^:\r\n]*:(.+)$", self.vcf_info or "", re.MULTILINE | re.IGNORECASE)
+        return match.group(1).strip() or None if match else None
+
+    def is_signed_by(self, bot_token: str) -> bool:
+        """
+        Check ``hash == HMAC-SHA256(bot_token, vcf_info)`` in constant time.
+
+        False when there is no hash (the contact was not shared with the
+        ``request_contact`` button) or the signature does not match.
+        """
+        received, vcf = self.contact_hash, self.vcf_info
+        if not received or vcf is None or not bot_token:
+            return False
+        # The documentation asks to hash vcf_info with real line breaks. A JSON
+        # parser already produced them; a double-escaped value is handled too.
+        candidates = [vcf]
+        if "\\r\\n" in vcf:
+            candidates.append(vcf.replace("\\r\\n", "\r\n"))
+        received = received.strip()
+        for text in candidates:
+            digest = hmac.new(bot_token.encode(), text.encode(), hashlib.sha256).digest()
+            # Hex is the documented encoding for MAX signatures; base64 is
+            # accepted as well — either way it is a full HMAC comparison.
+            if hmac.compare_digest(digest.hex().encode(), received.lower().encode()):
+                return True
+            if hmac.compare_digest(base64.b64encode(digest), received.encode()):
+                return True
+        return False
+
+    def verify(self, bot_token: str, sender_id: Optional[int] = None) -> bool:
+        """
+        True only for a contact that is signed by MAX for this bot and — when
+        ``sender_id`` is given — refers to the very user who sent the message.
+
+        The second condition stops a user from passing off somebody else's
+        signed contact as their own.
+        """
+        if not self.is_signed_by(bot_token):
+            return False
+        if sender_id is not None and self.user_id is not None and self.user_id != sender_id:
+            return False
+        return True
 
 
 class Location(Attachment):
@@ -200,3 +320,16 @@ class Upload(MaxObject):
     """Raw upload URL result from /uploads endpoint"""
     url: Optional[str] = None
     token: Optional[str] = None
+
+
+def parse_attachment(value):
+    """Parse known attachments into useful types, preserving unknown payloads."""
+    if isinstance(value, Attachment):
+        return value
+    if not isinstance(value, dict):
+        return value  # Let Pydantic report malformed input.
+    attachment_class = {
+        "image": Image, "video": Video, "audio": Audio, "file": File,
+        "sticker": Sticker, "contact": Contact, "location": Location, "share": Share,
+    }.get(value.get("type"), Attachment)
+    return attachment_class(**value)

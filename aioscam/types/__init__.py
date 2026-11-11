@@ -6,7 +6,7 @@ from aioscam.types.base import MaxObject
 from aioscam.types.user import User
 from aioscam.types.chat import Chat
 from aioscam.types.message import Message, MessageBody, MessageEntity, Recipient
-from aioscam.types.update import Update
+from aioscam.types.update import Update, BotAdminPermissionsChanged
 from aioscam.types.keyboard import (
     Keyboard,
     InlineKeyboard,
@@ -33,7 +33,7 @@ from aioscam.types.attachment import (
     InputMedia,
 )
 from aioscam.types.callback import Callback
-from aioscam.types.chats import Chats
+from aioscam.types.chats import Chats, ChatMembersPage
 from aioscam.types.subscription import Subscription
 from aioscam.types.command import Command, BotCommand
 
@@ -46,6 +46,7 @@ __all__ = [
     "MessageEntity",
     "Recipient",
     "Update",
+    "BotAdminPermissionsChanged",
     "Keyboard",
     "InlineKeyboard",
     "Button",
@@ -69,6 +70,7 @@ __all__ = [
     "InputMedia",
     "Callback",
     "Chats",
+    "ChatMembersPage",
     "Subscription",
     "Command",
     "BotCommand",

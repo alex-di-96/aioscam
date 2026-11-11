@@ -10,12 +10,66 @@ Supports 3 environment modes via .env file or environment variables:
 import logging
 import os
 from enum import Enum
+from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
 
-# Load .env file from project root
-load_dotenv()
+
+def _nearest_env_file(start: Path) -> Optional[Path]:
+    """The closest ``.env`` at ``start`` or in any directory above it."""
+    for directory in (start, *start.parents):
+        candidate = directory / ".env"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_env_files() -> None:
+    """
+    Load ``.env`` for the running bot without leaking another project's secrets.
+
+    Lookup order (existing environment variables always win):
+
+    1. the nearest ``.env`` at or above the current working directory — the
+       bot project that is actually being run;
+    2. the nearest ``.env`` above the installed package (the historical
+       behaviour, kept for bots whose service does not set a working
+       directory) — except a ``.env`` lying next to the ``aioscam`` package
+       itself. That one belongs to the framework's own source checkout: with
+       an editable install it used to hand the framework's development bot
+       token to every other project importing aioscam.
+
+    Set ``AIOSCAM_NO_DOTENV=1`` to disable all of this and manage the
+    environment yourself.
+
+    Only ``dotenv.load_dotenv`` is used, and any failure here is swallowed:
+    reading an optional file must never break ``import aioscam`` (applications
+    and their tests may replace the ``dotenv`` module with a minimal stub).
+    """
+    if os.getenv("AIOSCAM_NO_DOTENV", "").strip().lower() in ("1", "true", "yes"):
+        return
+
+    try:
+        cwd_env = _nearest_env_file(Path.cwd())
+        if cwd_env is not None:
+            load_dotenv(cwd_env)
+
+        package_dir = Path(__file__).resolve().parent
+        package_env = _nearest_env_file(package_dir.parent)
+        if (
+            package_env is not None
+            and package_env != cwd_env
+            # The checkout root of an editable/source install: not ours to read
+            # unless it is also the project being run (covered by step 1).
+            and package_env.parent != package_dir.parent
+        ):
+            load_dotenv(package_env)
+    except Exception as exc:  # pragma: no cover - depends on the host environment
+        logging.getLogger(__name__).debug("Skipping .env loading: %s", exc)
+
+
+_load_env_files()
 
 
 class EnvMode(str, Enum):
@@ -92,43 +146,79 @@ class Config:
     
     def _get_env_mode(self, env_mode: Optional[str] = None) -> EnvMode:
         """Determine environment mode"""
-        mode = env_mode or os.getenv("AIOSCAM_ENV", "prod").lower()
+        return _resolve_env_mode(env_mode)
 
-        try:
-            return EnvMode(mode)
-        except ValueError:
-            logging.warning(f"Invalid AIOSCAM_ENV={mode!r}, defaulting to 'prod'")
-            return EnvMode.PROD
-    
     def setup_logging(self, logger_name: str = "aioscam") -> logging.Logger:
         """
         Setup logging for the framework
-        
+
         Args:
             logger_name: Root logger name (default: 'aioscam')
-            
+
         Returns:
             Configured logger
         """
-        logger = logging.getLogger(logger_name)
-        logger.setLevel(self._log_level)
-        
-        # Only add handler if no handlers exist
-        if not logger.handlers:
-            handler = logging.StreamHandler()
-            handler.setLevel(self._log_level)
-            formatter = logging.Formatter(self._log_format)
-            handler.setFormatter(formatter)
-            logger.addHandler(handler)
-        
-        return logger
-    
+        return _apply_logging(logger_name, self._log_level, self._log_format, force_level=True)
+
     def __repr__(self) -> str:
         return (
             f"Config(env_mode={self._env_mode.value!r}, "
             f"log_level={logging.getLevelName(self._log_level)}, "
             f"api_url={self.api_url!r})"
         )
+
+
+def _resolve_env_mode(env_mode: Optional[str] = None) -> EnvMode:
+    """AIOSCAM_ENV (or an explicit value) → EnvMode; unknown values mean prod."""
+    mode = (env_mode or os.getenv("AIOSCAM_ENV", "prod")).lower()
+    try:
+        return EnvMode(mode)
+    except ValueError:
+        logging.warning(f"Invalid AIOSCAM_ENV={mode!r}, defaulting to 'prod'")
+        return EnvMode.PROD
+
+
+def _apply_logging(logger_name: str, level: int, fmt: str, force_level: bool) -> logging.Logger:
+    """
+    Configure the framework logger.
+
+    * The level is applied when ``force_level`` is set or the logger has no
+      level of its own yet — an application that already called
+      ``logging.getLogger("aioscam").setLevel(...)`` keeps its choice.
+    * Our own StreamHandler is added only when nothing would print the
+      records otherwise. If the application configured the root logger
+      (``logging.basicConfig`` etc.), records propagate there and a second
+      handler here would print every line twice.
+    """
+    logger = logging.getLogger(logger_name)
+    if force_level or logger.level == logging.NOTSET:
+        logger.setLevel(level)
+
+    if not logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setLevel(level)
+        handler.setFormatter(logging.Formatter(fmt))
+        logger.addHandler(handler)
+
+    return logger
+
+
+def setup_framework_logging(logger_name: str = "aioscam") -> logging.Logger:
+    """
+    Configure framework logging from ``AIOSCAM_ENV`` alone.
+
+    Unlike :class:`Config`, this needs no bot token, so ``Dispatcher()`` works
+    when the token is passed straight to ``Bot(token=...)`` and is absent from
+    the environment. ``AIOSCAM_ENV`` set explicitly always decides the level;
+    otherwise a level the application already chose is respected.
+    """
+    mode = _resolve_env_mode()
+    return _apply_logging(
+        logger_name,
+        LOG_LEVELS[mode],
+        LOG_FORMATS[mode],
+        force_level="AIOSCAM_ENV" in os.environ,
+    )
 
 
 # Global config instance (lazy loaded)
@@ -141,11 +231,11 @@ def get_config(
 ) -> Config:
     """
     Get or create global configuration
-    
+
     Args:
         env_mode: Override environment mode
         bot_token: Override bot token
-        
+
     Returns:
         Config instance
     """

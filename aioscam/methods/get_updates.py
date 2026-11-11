@@ -24,6 +24,8 @@ class GetUpdates(BaseMethod):
         timeout: int = 30,
         types: Optional[List[str]] = None,
     ):
+        if types and "bot_admin_permissions_changed" in types:
+            raise ValueError("bot_admin_permissions_changed is webhook-only; subscribe via subscribe_webhook()")
         super().__init__(ApiPath.GET_UPDATES.value, method=HttpMethod.GET)
         self.marker = marker
         self.limit = limit
@@ -41,7 +43,7 @@ class GetUpdates(BaseMethod):
             params["marker"] = self.marker
 
         if self.types:
-            params["types"] = self.types
+            params["types"] = ",".join(self.types)
 
         return params
 

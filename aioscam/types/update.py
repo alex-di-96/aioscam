@@ -5,7 +5,7 @@ Uses rich types from types/user.py, types/message.py for consistency.
 Raw API field names (user_id, mid, seq) are supported via aliases.
 """
 
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List, Literal
 from aioscam.types.base import MaxObject
 from aioscam.types.user import User
 from aioscam.types.message import Message, MessageBody, Recipient
@@ -61,6 +61,16 @@ class Update(MaxObject):
     chat_id: Optional[int] = None
     user: Optional[User] = None
 
+    # Removal events have IDs rather than a full message object.
+    message_id: Optional[str] = None
+    post_id: Optional[str] = None
+    is_channel: Optional[bool] = None
+
+    # bot_admin_permissions_changed (webhook only).
+    bot_id: Optional[int] = None
+    is_admin: Optional[bool] = None
+    permissions: Optional[List[str]] = None
+
     # Compatibility field
     update_id: Optional[int] = None
 
@@ -102,7 +112,27 @@ class Update(MaxObject):
         """Get message recipient or bot_started chat"""
         if self.message:
             return self.message.recipient
-        # bot_started: create recipient from chat_id
-        if self.chat_id:
-            return Recipient(chat_id=self.chat_id, chat_type="dialog", user_id=self.user_id)
+        if self.chat_id is not None:
+            kind = self.update_type or ""
+            if kind.startswith("comment_") or self.is_channel is True:
+                chat_type = "channel"
+            elif kind in ("bot_added", "bot_removed", "bot_admin_permissions_changed") and self.is_channel is False:
+                chat_type = "chat"
+            elif kind.startswith("dialog_") or kind in ("bot_started", "bot_stopped"):
+                chat_type = "dialog"
+            else:
+                chat_type = None  # A bare chat_id alone does not reveal its type.
+            return Recipient(chat_id=self.chat_id, chat_type=chat_type, user_id=self.user_id, post_id=self.post_id)
         return None
+
+
+class BotAdminPermissionsChanged(Update):
+    """Webhook-only event; unknown permission names remain forward-compatible."""
+
+    update_type: Literal["bot_admin_permissions_changed"] = "bot_admin_permissions_changed"
+    timestamp: int
+    chat_id: int
+    user_id: int
+    bot_id: int
+    is_channel: bool
+    is_admin: bool

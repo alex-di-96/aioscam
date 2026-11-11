@@ -33,7 +33,8 @@ class TestIntegrationEchoBot:
             if event.message.has_text:
                 return f"echo: {event.message.text}"
         
-        router.include_router(router)  # This will fail, test prevention
+        with pytest.raises(ValueError):
+            router.include_router(router)
         dp.include_router(router)
         
         # Simulate /start command
@@ -312,49 +313,30 @@ class TestIntegrationPollingSimulation:
         
         # Simulate bot
         bot = MagicMock()
-        bot.get_updates = AsyncMock(side_effect=[
-            # First batch
-            [
-                {
-                    "update_id": 1,
-                    "message_created": {
-                        "message": {
-                            "id": 1,
-                            "chat": {"id": 1, "type": "private"},
-                            "body": {"text": "Hello"}
-                        },
-                        "chat": {"id": 1, "type": "private"}
-                    }
-                },
-                {
-                    "update_id": 2,
-                    "message_created": {
-                        "message": {
-                            "id": 2,
-                            "chat": {"id": 1, "type": "private"},
-                            "body": {"text": "World"}
-                        },
-                        "chat": {"id": 1, "type": "private"}
-                    }
-                }
-            ],
-            # Second batch (empty - stop polling)
-            []
-        ])
+        bot.auto_brand = bot.auto_telemetry = False
+        calls = []
+
+        async def get_updates(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return {"updates": [], "marker": 10}  # Empty startup backlog.
+            if len(calls) == 2:
+                return {"updates": [
+                    {"update_type": "message_created", "message": {
+                        "sender": {"user_id": 2}, "recipient": {"chat_id": 1},
+                        "body": {"mid": text, "text": text},
+                    }} for text in ("Hello", "World")
+                ], "marker": 20}
+            assert processed_messages == ["Hello", "World"]
+            assert kwargs["marker"] == 20
+            await dp.stop_polling()
+            return {"updates": [], "marker": 20}
+
+        bot.get_updates = AsyncMock(side_effect=get_updates)
         bot.get_subscriptions = AsyncMock(return_value=[])
-        bot.delete_webhook = AsyncMock(return_value=True)
-        
-        # Run polling for short time
-        try:
-            await asyncio.wait_for(
-                dp.start_polling(bot, skip_updates=False),
-                timeout=2.0
-            )
-        except asyncio.TimeoutError:
-            dp._running = False
-        
-        # Check that messages were processed
-        assert len(processed_messages) >= 0  # May vary based on timing
+        await asyncio.wait_for(dp.start_polling(bot, skip_updates=False), timeout=2.0)
+        assert processed_messages == ["Hello", "World"]
+        assert not dp._running
 
 
 class TestIntegrationWebhookSecret:
@@ -364,22 +346,14 @@ class TestIntegrationWebhookSecret:
     async def test_webhook_with_secret_token(self):
         """Test webhook validates secret token"""
         from aiohttp import web
+        from aioscam.webhook import AiohttpWebhookHandler
         
         dp = Dispatcher()
         bot = MagicMock()
         
-        dp._webhook_secret = "secret_token_123"
-        
         app = web.Application()
-        
-        async def webhook_handler(request):
-            if dp._webhook_secret:
-                request_token = request.headers.get("X-Max-Secret-Token")
-                if not request_token or request_token != dp._webhook_secret:
-                    return web.json_response({"ok": False}, status=401)
-            return web.json_response({"ok": True})
-        
-        app.router.add_post("/webhook", webhook_handler)
+        webhook_handler = AiohttpWebhookHandler(bot, dp, secret_token="secret_token_123")
+        app.router.add_post("/webhook", webhook_handler.handle)
         
         async with TestClient(TestServer(app)) as client:
             # Without token
@@ -390,7 +364,7 @@ class TestIntegrationWebhookSecret:
             resp = await client.post(
                 "/webhook",
                 json={},
-                headers={"X-Max-Secret-Token": "wrong"}
+                headers={"X-Max-Bot-Api-Secret": "wrong"}
             )
             assert resp.status == 401
             
@@ -398,7 +372,7 @@ class TestIntegrationWebhookSecret:
             resp = await client.post(
                 "/webhook",
                 json={"update_id": 1},
-                headers={"X-Max-Secret-Token": "secret_token_123"}
+                headers={"X-Max-Bot-Api-Secret": "secret_token_123"}
             )
             assert resp.status == 200
 

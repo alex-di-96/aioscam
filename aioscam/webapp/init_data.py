@@ -21,7 +21,7 @@ import hmac
 import json
 import time
 from typing import Optional
-from urllib.parse import parse_qsl, unquote_plus
+from urllib.parse import parse_qsl
 
 from pydantic import BaseModel
 
@@ -46,6 +46,11 @@ class WebAppDataError(ValueError):
     """
 
     hint: str = ""
+    #: Stable machine-readable reason, safe to send to the client.
+    code: str = "missing"
+    #: Fixed human-readable text, safe to send to the client. It never quotes
+    #: the received data and never includes ``hint`` (a server-side diagnostic).
+    public_message: str = "initData is required"
 
     def __init__(self, message: str, hint: str = ""):
         super().__init__(message)
@@ -69,6 +74,9 @@ class WebAppSignatureError(WebAppDataError):
     Security: always return HTTP 401, never reveal which field is wrong.
     """
 
+    code = "invalid_signature"
+    public_message = "initData signature is invalid"
+
     def __init__(self) -> None:
         super().__init__(
             "initData signature is invalid",
@@ -83,6 +91,9 @@ class WebAppExpiredError(WebAppDataError):
     The user must close and re-open the mini-app to get fresh initData.
     Typical lifetime: 24 h (default). For high-security apps use 1 h.
     """
+
+    code = "expired"
+    public_message = "initData expired; reopen the mini-app"
 
     def __init__(self, age_seconds: int, max_age: int) -> None:
         super().__init__(
@@ -101,6 +112,9 @@ class WebAppMissingFieldError(WebAppDataError):
     this request did not come from a real Max WebApp client.
     """
 
+    code = "malformed"
+    public_message = "initData is malformed"
+
     def __init__(self, field: str) -> None:
         super().__init__(
             f"initData missing required field: '{field}'",
@@ -114,7 +128,13 @@ class WebAppParseError(WebAppDataError):
     initData could not be parsed as a URL-encoded query string.
 
     Indicates garbage input — not a real Max WebApp session.
+
+    ``detail`` must be a fixed description. Never put received keys or values
+    into it: the text can reach logs and, through a careless frontend, a page.
     """
+
+    code = "malformed"
+    public_message = "initData is malformed"
 
     def __init__(self, detail: str) -> None:
         super().__init__(
@@ -131,6 +151,9 @@ class FeatureUnavailableError(WebAppDataError):
     the user is running Max on. Check ``bridge.isAvailable`` and
     ``bridge.platform`` on the frontend before calling platform-only methods.
     """
+
+    code = "feature_unavailable"
+    public_message = "feature is not available on this platform"
 
     def __init__(self, feature: str, platforms: str = "iOS and Android") -> None:
         super().__init__(
@@ -197,10 +220,18 @@ def validate_init_data(
     Raises:
         WebAppDataError: If signature is invalid, data is expired, or parsing fails
     """
+    if not isinstance(init_data_raw, str):
+        raise WebAppParseError("initData must be a string")
     try:
-        params = dict(parse_qsl(init_data_raw, keep_blank_values=True))
+        pairs = parse_qsl(init_data_raw, keep_blank_values=True, errors="strict")
     except Exception as exc:
-        raise WebAppParseError(str(exc)) from exc
+        raise WebAppParseError("not a valid URL-encoded string") from exc
+    params = {}
+    for key, value in pairs:
+        if key in params:
+            # Do not name the key: it is attacker-controlled text.
+            raise WebAppParseError("duplicate parameter")
+        params[key] = value
 
     received_hash = params.pop("hash", None)
     if not received_hash:
@@ -211,7 +242,7 @@ def validate_init_data(
     secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
     expected_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
 
-    if not hmac.compare_digest(expected_hash, received_hash):
+    if not hmac.compare_digest(expected_hash.encode(), received_hash.encode()):
         raise WebAppSignatureError()
 
     if "auth_date" not in params:
@@ -219,7 +250,7 @@ def validate_init_data(
     try:
         auth_date = int(params["auth_date"])
     except ValueError as exc:
-        raise WebAppParseError(f"'auth_date' is not an integer: {params['auth_date']!r}") from exc
+        raise WebAppParseError("'auth_date' is not an integer") from exc
 
     if max_age:
         age = int(time.time()) - auth_date
@@ -229,16 +260,18 @@ def validate_init_data(
     user: Optional[WebAppUser] = None
     if "user" in params:
         try:
-            user = WebAppUser(**json.loads(unquote_plus(params["user"])))
-        except Exception:
-            pass
+            # parse_qsl already decoded the value used for HMAC verification.
+            # Decoding again can turn a literal %22 in a name into JSON syntax.
+            user = WebAppUser(**json.loads(params["user"]))
+        except (ValueError, TypeError) as exc:
+            raise WebAppParseError("invalid user object") from exc
 
     chat: Optional[WebAppChat] = None
     if "chat" in params:
         try:
-            chat = WebAppChat(**json.loads(unquote_plus(params["chat"])))
-        except Exception:
-            pass
+            chat = WebAppChat(**json.loads(params["chat"]))
+        except (ValueError, TypeError) as exc:
+            raise WebAppParseError("invalid chat object") from exc
 
     return WebAppInitData(
         query_id=params.get("query_id"),
@@ -288,7 +321,7 @@ def validate_contact(
     check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
     expected = hmac.new(bot_token.encode(), check_string.encode(), hashlib.sha256).hexdigest()
 
-    if not hmac.compare_digest(expected, contact_hash):
+    if not hmac.compare_digest(expected.encode(), contact_hash.encode()):
         raise WebAppSignatureError()
 
     return WebAppContact(phone=phone, auth_date=auth_date, hash=contact_hash)
