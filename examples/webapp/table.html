@@ -284,20 +284,27 @@ function setSseState(ok, label) {
   document.getElementById("sse-label").textContent = label;
 }
 
+// Сессия: initData уходит на сервер один раз, дальше — короткоживущий ключ,
+// который страница сама обновляет. Поток событий открывается по одноразовому
+// билету, поэтому в адресе (и в журнале веб-сервера) нет ничего многоразового.
+const session = bridge.createSession({
+  apiBase: API, apiPrefix: API_PREFIX,
+  onExpired: () => setSseState(false, "Сессия истекла — закройте и откройте мини-приложение заново"),
+});
+
 function connectSSE() {
   if (!bridge.initData) { setSseState(false, "initData недоступен (откройте внутри Max)"); return; }
-  const url = API + API_PREFIX + "/events?initData=" + encodeURIComponent(bridge.initData);
-  const es = new EventSource(url);
-  es.addEventListener("connected", (e) => {
-    setSseState(true, "Подключено");
-    onEvent("connected", JSON.parse(e.data));
+  const forward = (type) => (data) => { try { onEvent(type, data); } catch (_) {} };
+  session.events("/events", {
+    events: {
+      connected: (data) => { setSseState(true, "Подключено"); onEvent("connected", data); },
+      bot_message: forward("bot_message"),
+      chat_message: forward("chat_message"),
+      message_sent: forward("message_sent"),
+      contact_shared: forward("contact_shared"),
+    },
+    onDown: () => setSseState(false, "Нет связи, переподключение…"),
   });
-  ["bot_message", "chat_message", "message_sent", "contact_shared"].forEach(t => {
-    es.addEventListener(t, (e) => {
-      try { onEvent(t, JSON.parse(e.data)); } catch (_) {}
-    });
-  });
-  es.onerror = () => setSseState(false, "Ошибка, переподключение…");
 }
 
 connectSSE();

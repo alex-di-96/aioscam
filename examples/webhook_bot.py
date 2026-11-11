@@ -4,7 +4,7 @@ Webhook Bot — production-ready webhook server with aiohttp
 DEMONSTRATES
 ────────────
   • AiohttpWebhookHandler           — aiohttp-based webhook receiver
-  • secret_token validation         — X-Max-Secret-Token header check
+  • secret_token validation         — X-Max-Bot-Api-Secret header check
   • bot.subscribe_webhook(url)      — register webhook with Max API
   • bot.unsubscribe_webhook(url)    — deregister on shutdown
   • signal-based graceful shutdown  — SIGINT / SIGTERM (works with systemd)
@@ -43,7 +43,7 @@ POLLING vs WEBHOOK
 SECRET TOKEN
 ────────────
   When WEBHOOK_SECRET is set, AiohttpWebhookHandler rejects any request that
-  does not include the matching X-Max-Secret-Token header.
+  does not include the matching X-Max-Bot-Api-Secret header.
   This prevents unauthorized parties from injecting fake updates.
 """
 
@@ -109,7 +109,7 @@ async def main():
         BotCommand(name="info",  description="URL, хост, порт и статус secret"),
     ])
 
-    # AiohttpWebhookHandler validates X-Max-Secret-Token when secret_token is set.
+    # AiohttpWebhookHandler validates X-Max-Bot-Api-Secret when secret_token is set.
     # Any request without the correct token returns HTTP 401.
     webhook_handler = AiohttpWebhookHandler(
         bot, dp,
@@ -125,7 +125,7 @@ async def main():
     site = web.TCPSite(runner, HOST, PORT)
 
     logger.info("Subscribing to webhook: %s", WEBHOOK_URL)
-    await bot.subscribe_webhook(WEBHOOK_URL)
+    await bot.subscribe_webhook(WEBHOOK_URL, secret=WEBHOOK_SECRET or None)
 
     # Graceful shutdown on SIGINT (Ctrl+C) and SIGTERM (systemd stop)
     stop_event = asyncio.Event()

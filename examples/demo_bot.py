@@ -37,6 +37,7 @@ from aioscam.enums import ParseMode, SenderAction
 from aioscam.fsm import State, StatesGroup
 from aioscam.utils.keyboard import KeyboardBuilder
 from aioscam.utils.deep_linking import create_deep_link
+from aioscam.types.attachment import Contact
 
 # PIL — image processing (demo only, NOT part of the framework)
 try:
@@ -705,6 +706,37 @@ async def cmd_contact(event):
         "📱 **Запрос контакта**\n\n"
         "Нажмите кнопку чтобы поделиться контактом:",
         keyboard=kb.to_dict()
+    )
+
+
+def has_contact(event):
+    """
+    Фильтр-функция: пропускает сообщение с вложением-контактом и передаёт его
+    обработчику аргументом `contact` (фильтр может вернуть dict с данными).
+    """
+    message = getattr(event, "message", None)
+    attachments = (message.attachments if message else None) or []
+    contact = next((a for a in attachments if isinstance(a, Contact)), None)
+    return {"contact": contact} if contact else False
+
+
+@main_router.message_created(has_contact)
+async def on_contact(event, contact):
+    """
+    Контакт получен: проверяем подпись MAX и принадлежность отправителю.
+
+    Подпись есть только у контакта, отправленного кнопкой «Поделиться контактом».
+    Карточка, прикреплённая через 📎, или чужой контакт проверку не проходят —
+    такой номер нельзя использовать для входа или регистрации.
+    """
+    verified = contact.verify(event.bot.token, sender_id=event.user_id)
+    phone = contact.phone or ""
+    masked = f"{phone[:2]}…{phone[-2:]}" if len(phone) >= 6 else "скрыт"
+    await event.answer(
+        ("✅ Номер подтверждён: контакт подписан MAX и принадлежит вам." if verified
+         else "⚠️ Номер НЕ подтверждён: отправьте свой контакт кнопкой из /contact.")
+        + f"\nТелефон: {masked}",
+        format="none",  # в тексте есть данные пользователя — без разметки
     )
 
 
@@ -1797,9 +1829,7 @@ async def main():
     await bot.set_my_commands(commands)
     print(f"✅ Зарегистрировано {len(commands)} команд: {[c.name for c in commands]}")
     
-    # Bot description branding is applied automatically by start_polling()
-    # To change description manually: await bot.set_bot_info(description="...")
-    # To opt out of auto-branding:    Bot(auto_brand=False)
+    # Installed SDK version: bot.framework_version.
     
     try:
         await dp.start_polling(bot, backlog="collapse")

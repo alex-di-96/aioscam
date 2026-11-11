@@ -16,7 +16,10 @@ WebApp Bot — Max mini-app полный пример с двусторонне�
   GET  /app, /app/*     — Mini App фронтенд (HTML/JS) — это URL для Max bot dashboard,
                            НЕ bare WEBAPP_URL
   GET  {API_PREFIX}/me          — профиль пользователя из initData
-  POST {API_PREFIX}/auth        — валидация initData, возвращает user
+  POST {API_PREFIX}/session     — initData → ключ сессии (один раз за запуск мини-приложения)
+  POST {API_PREFIX}/session/refresh | /ticket | /close — обновление ключа, билет для SSE, выход
+                                  (эти четыре маршрута обслуживает сам WebAppMiddleware)
+  POST {API_PREFIX}/auth        — возвращает пользователя текущей сессии
   POST {API_PREFIX}/contact     — запрос и валидация контакта
   POST {API_PREFIX}/send        — WebApp отправляет сообщение через бота
   POST {API_PREFIX}/command     — WebApp вызывает команду бота (/start и т.д.) кнопкой
@@ -58,6 +61,10 @@ WebApp Bot — Max mini-app полный пример с двусторонне�
   export WEBAPP_ORIGIN=https://your-app.example.com
   export API_PORT=8080
   export WEBAPP_API_PREFIX=/api          # optional — move off /api for stronger masking
+  export WEBAPP_SESSION_KEY_TTL=900      # optional — seconds a session key lives (see build_sessions)
+  export WEBAPP_SESSION_TTL=43200        # optional — seconds until the mini-app must be reopened
+  export WEBAPP_SESSION_DB=.aioscam/bot.db  # optional — "" keeps sessions in memory only
+  export LIVE_CHECKS=1                   # optional — adds /check_* commands for manual acceptance
   python examples/webapp_bot.py
 
   В Max bot dashboard в качестве Mini App URL указать WEBAPP_URL + /app
@@ -72,17 +79,16 @@ from pathlib import Path
 
 from aiohttp import web
 
-from aioscam import Bot, BotCommand, Command, Dispatcher, Router
+from aioscam import Bot, BotCommand, Command, Dispatcher, Router, __version__
 from aioscam.utils.keyboard import KeyboardBuilder
 from aioscam.utils.capabilities import BotCapabilities
 from aioscam.webapp import (
     EventStreamManager,
-    FeatureUnavailableError,
     WebAppDataError,
-    WebAppExpiredError,
     WebAppSignatureError,
     validate_contact,
 )
+from aioscam.webapp import WebAppSessionManager
 from aioscam.webapp.aiohttp import HomePage, WebAppFailGuard, WebAppMiddleware, cors_middleware
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -105,6 +111,10 @@ STATIC_DIR = Path(__file__).parent / "webapp"
 
 sse = EventStreamManager()
 fail_guard = WebAppFailGuard(max_failures=20, window=60.0, ban_seconds=300.0)
+# Reverse proxies in front of this server (comma-separated addresses / CIDR).
+# Behind nginx every request arrives from the proxy address; without this
+# list the fail guard would ban all users at once after one scanner's probes.
+TRUSTED_PROXIES = [p.strip() for p in os.getenv("WEBAPP_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if p.strip()]
 
 # ── Bot setup ──────────────────────────────────────────────────────────────────
 
@@ -118,7 +128,7 @@ router = Router()
 # нажатие кнопки в WebApp выполняет ту же логику, что и команда из чата.
 
 async def _start_payload():
-    return {
+    payload = {
         "text": (
             "👋 Привет! Я демо-бот AioScam WebApp.\n\n"
             "Команды:\n"
@@ -127,6 +137,17 @@ async def _start_payload():
             "/status — активные WebApp-сессии"
         )
     }
+    if os.environ.get("AI_ENABLED") == "1":
+        menu = await _ai_payload()
+        payload["text"] += "\n\n" + menu["text"]
+        payload["inline_keyboard"] = menu["inline_keyboard"]
+    return payload
+
+
+async def _ai_payload():
+    from aioscam.ai import build_ai_demo_menu
+
+    return build_ai_demo_menu()
 
 
 async def _webapp_payload():
@@ -162,13 +183,14 @@ COMMAND_HANDLERS = {
     "start":  _start_payload,
     "webapp": _webapp_payload,
     "status": _status_payload,
+    "ai": _ai_payload,
 }
 
 
 @router.message_created(Command("start"))
 async def cmd_start(event):
     payload = await _start_payload()
-    await event.answer(payload["text"])
+    await event.answer(payload["text"], inline_keyboard=payload.get("inline_keyboard"))
 
 
 @router.message_created(Command("webapp"))
@@ -185,8 +207,9 @@ async def cmd_echo(event):
         await event.answer("Использование: /echo <текст>")
         return
 
-    sender = event.message.sender
-    user_id = sender["user_id"]
+    user_id = event.user_id
+    if user_id is None:
+        return
 
     # Ответ в чат
     await event.answer(f"🔁 {text}")
@@ -214,13 +237,16 @@ async def cmd_status(event):
 @router.message_created()
 async def on_any_message(event):
     """Все обычные сообщения — пушим в WebApp как уведомление."""
+    if not event.message:
+        return
     body = event.message.body
     text = getattr(body, "text", "") or ""
     if not text or text.startswith("/"):
         return
 
-    sender = event.message.sender
-    user_id = sender["user_id"]
+    user_id = event.user_id
+    if user_id is None:
+        return
 
     n = await sse.publish(
         user_id=user_id,
@@ -241,6 +267,8 @@ async def handle_health(request: web.Request) -> web.Response:
     return web.json_response({
         "ok": True,
         "service": "aioscam-webapp",
+        "framework_version": __version__,
+        "ai_enabled": os.environ.get("AI_ENABLED") == "1",
         "sse_users": sse.connection_count(),
     })
 
@@ -374,12 +402,14 @@ async def handle_send(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "text too long (max 4000)"}, status=400)
 
     user_id = init_data.user.id
-    chat_id = body.get("chat_id", user_id)  # по умолчанию — личный диалог
+    chat_id = body.get("chat_id")
+    # User IDs and chat IDs are different namespaces. A private reply uses
+    # user_id only; an explicitly selected chat uses chat_id only.
+    recipient = {"chat_id": chat_id} if chat_id is not None else {"user_id": user_id}
 
     try:
         result = await bot.send_message(
-            chat_id=chat_id,
-            user_id=user_id,
+            **recipient,
             text=f"📱 [из мини-приложения]\n{text}",
         )
         logger.info(f"WebApp→Bot send: user_id={user_id} text={text!r:.50}")
@@ -402,7 +432,8 @@ async def handle_command(request: web.Request) -> web.Response:
     POST /api/command
     WebApp → Bot: выполняет команду бота (как кнопку в чате) и доставляет
     результат в чат пользователя — та же логика, что у /start, /webapp, /status.
-    Body: { "command": "start" | "webapp" | "status" }
+    Body: { "command": "start" | "webapp" | "status" | "ai" }
+    "ai" sends the test menu to the chat; it does not generate an AI response.
     """
     init_data = request["webapp_init_data"]
     if not init_data.user:
@@ -415,6 +446,8 @@ async def handle_command(request: web.Request) -> web.Response:
 
     command = (body.get("command") or "").strip().lstrip("/")
     handler = COMMAND_HANDLERS.get(command)
+    if command == "ai" and os.environ.get("AI_ENABLED") != "1":
+        handler = None
     if handler is None:
         return web.json_response({"ok": False, "error": f"Unknown command: {command}"}, status=400)
 
@@ -423,7 +456,6 @@ async def handle_command(request: web.Request) -> web.Response:
 
     try:
         await bot.send_message(
-            chat_id=user_id,
             user_id=user_id,
             text=payload["text"],
             inline_keyboard=payload.get("inline_keyboard"),
@@ -455,9 +487,13 @@ async def handle_events(request: web.Request) -> web.Response:
       message_sent   — WebApp-сообщение доставлено
       command_executed — WebApp выполнила команду бота (/api/command)
 
-    Клиент (JS):
-      const es = new EventSource('/api/events', {headers: {Authorization: 'MaxWebApp ...'}});
-      es.addEventListener('bot_message', e => console.log(JSON.parse(e.data)));
+    Клиент (JS, см. examples/webapp/max-bridge.js):
+      const session = bridge.createSession();
+      session.events('/events', {events: {bot_message: data => console.log(data)}});
+
+    Поток открывается по одноразовому билету (?ticket=...), а не по initData
+    в адресе, и закрывается вместе с сессией: событие auth_expired, затем
+    конец соединения.
     """
     init_data = request["webapp_init_data"]
     if not init_data.user:
@@ -526,16 +562,49 @@ async def auth_log_middleware(request: web.Request, handler):
     return response
 
 
+def build_sessions() -> WebAppSessionManager:
+    """
+    Session settings of the demo.
+
+    WEBAPP_SESSION_KEY_TTL  — seconds one key lives (default 900). Also how
+                              long a closed or sleeping mini-app keeps access.
+    WEBAPP_SESSION_TTL      — seconds after which the mini-app must be
+                              reopened regardless of renewals (default 12 h).
+    WEBAPP_SESSION_DB       — SQLite file for sessions (default
+                              .aioscam/bot.db); set to an empty string to keep
+                              them in memory only.
+    """
+    return WebAppSessionManager(
+        bot_token=BOT_TOKEN,
+        key_ttl=int(os.getenv("WEBAPP_SESSION_KEY_TTL", "900")),
+        session_ttl=int(os.getenv("WEBAPP_SESSION_TTL", str(12 * 3600))),
+        db_path=os.getenv("WEBAPP_SESSION_DB", ".aioscam/bot.db") or None,
+    )
+
+
 def build_web_app() -> web.Application:
+    sessions = build_sessions()
     app = web.Application(
         middlewares=[
             body_limit_middleware,
             auth_log_middleware,
             cors_middleware(allow_origins=[WEBAPP_ORIGIN]),
-            WebAppMiddleware(bot_token=BOT_TOKEN, max_age=3600, api_prefix=API_PREFIX, fail_guard=fail_guard),
+            WebAppMiddleware(
+                bot_token=BOT_TOKEN, api_prefix=API_PREFIX,
+                fail_guard=fail_guard, trusted_proxies=TRUSTED_PROXIES,
+                # Sessions: the page sends initData once and then works with a
+                # key that lives for minutes and renews itself. The middleware
+                # serves {API_PREFIX}/session[/refresh|/ticket|/close] itself.
+                # Raw initData is no longer accepted on the other routes.
+                sessions=sessions,
+            ),
         ],
         client_max_size=MAX_BODY,
     )
+    # With a database file sessions survive a restart of the bot; an open
+    # mini-app keeps working instead of asking the user to reopen it.
+    app.on_startup.append(lambda _app: sessions.start())
+    app.on_cleanup.append(lambda _app: sessions.close())
 
     # Public — generic landing page at the bare domain root. Doesn't hint that
     # API_PREFIX/* exists; works with no JS (plain "Open in Max" link).
@@ -603,13 +672,49 @@ async def main():
             "or create a .env file with MAX_BOT_TOKEN=..."
         )
 
+    ai_client = None
+    try:
+        if os.environ.get("LIVE_CHECKS") == "1":
+            # Команды /check_* для ручной приёмки на настоящем клиенте MAX
+            # (examples/live_checks.py). Подключаются первыми: общий роутер
+            # ниже содержит обработчик, который ловит все сообщения подряд.
+            if __package__:
+                from .live_checks import setup_live_checks
+            else:
+                from live_checks import setup_live_checks
+            setup_live_checks(dp)
+        if os.environ.get("AI_ENABLED") == "1":
+            # Import only when enabled, keeping the OpenAI dependency optional.
+            if __package__:
+                from .ai_bot import build_ai_client, build_ai_limiter
+            else:
+                from ai_bot import build_ai_client, build_ai_limiter
+            from aioscam.ai import ChatAssistant, create_ai_router
+
+            ai_client, users = build_ai_client()
+            me = await bot.get_me()
+            dp.include_router(create_ai_router(ChatAssistant(ai_client),
+                                              bot_id=me["user_id"], allowed_user_ids=users,
+                                              usage_limiter=build_ai_limiter()))
+        await _run_demo()
+    finally:
+        if ai_client is not None:
+            await ai_client.close()
+        await bot.close()
+
+
+async def _run_demo():
     # ── Register commands ──────────────────────────────────────────────────────
-    await bot.set_my_commands([
+    commands = [
         BotCommand(name="start",  description="Приветствие"),
         BotCommand(name="webapp", description="Открыть мини-приложение"),
         BotCommand(name="echo",   description="Эхо + push в WebApp"),
         BotCommand(name="status", description="Активные WebApp-сессии"),
-    ])
+    ]
+    if os.environ.get("AI_ENABLED") == "1":
+        commands += [BotCommand(name="ai", description="Спросить AI"),
+                     BotCommand(name="ai_reset", description="Сбросить AI-диалог")]
+    await bot.set_my_commands(commands)
 
     # ── Probe and report capabilities ─────────────────────────────────────────
     caps = await BotCapabilities.probe(
@@ -624,18 +729,16 @@ async def main():
 
     web_app = build_web_app()
     runner  = web.AppRunner(web_app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", API_PORT)
-    await site.start()
-
-    logger.info("Ready.")
     try:
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", API_PORT)
+        await site.start()
+        logger.info("Ready.")
         await dp.start_polling(bot)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         await runner.cleanup()
-        await bot.close()
         logger.info("Stopped.")
 
 

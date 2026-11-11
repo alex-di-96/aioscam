@@ -40,6 +40,7 @@ import asyncio
 import logging
 
 from aioscam import Bot, Dispatcher, Router, Command, BotCommand
+from aioscam.middleware import CallbackAnswerMiddleware
 from aioscam.utils.keyboard import KeyboardBuilder
 
 logging.basicConfig(
@@ -51,6 +52,10 @@ logger = logging.getLogger(__name__)
 # ── Setup ─────────────────────────────────────────────────────────────────────
 
 dp = Dispatcher()
+# Safety net: if a handler returns without answering a callback (or raises),
+# the framework dismisses the button spinner itself. Handlers that do answer
+# are not affected. See the "🤷 Без ответа" button below.
+dp.add_middleware(CallbackAnswerMiddleware())
 router = Router()
 
 
@@ -65,6 +70,7 @@ async def cmd_start(event):
     builder.callback("🔔 Ответ + уведомление", "cb:notify")
     builder.row()
     builder.callback("⏹️ Только закрыть", "cb:close")
+    builder.callback("🤷 Без ответа", "cb:forgot")
 
     await event.answer(
         "🔘 **Callback Demo**\n\n"
@@ -105,7 +111,12 @@ async def handle_callback(event):
 
     elif callback_data == "cb:close":
         # No message or notification — spinner dismissed silently.
-        await event.bot.send_callback(callback_id=callback_id)
+        # event.answer_callback() is the short form of bot.send_callback(callback_id=...).
+        await event.answer_callback()
+
+    elif callback_data == "cb:forgot":
+        # Deliberately no answer: CallbackAnswerMiddleware closes the press.
+        logger.info("cb:forgot — handler does not answer; the middleware will")
 
     else:
         await event.bot.send_callback(

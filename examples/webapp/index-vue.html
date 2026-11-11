@@ -138,6 +138,16 @@
     <!-- ── TAB: Chat ─────────────────────────────────────────────────────── -->
     <div v-show="tab==='chat'" class="tc">
 
+      <div v-if="aiEnabled" style="margin-bottom:18px">
+        <div style="font-weight:600;margin-bottom:6px">🤖 Тест ИИ</div>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:8px">
+          Ответ → память → сброс: 7 → 14 → сброс диалога.
+          Покажи кнопки теста, затем вернись в чат бота.
+        </p>
+        <button class="btn" @click="openAiDemo">Показать тест в чате</button>
+        <div v-if="aiResult" class="res" :class="aiResult.cls">{{ aiResult.text }}</div>
+      </div>
+
       <!-- SSE -->
       <div class="sse-row">
         <div class="dot" :class="sseDotClass"></div>
@@ -234,6 +244,25 @@ createApp({
     const bridge = new MaxBridge();
     const API  = "";  // same-origin
     const API_PREFIX = "/api"; // injected by the server at request time — see webapp_bot.py
+    const aiEnabled = ref(false);
+    const aiResult = ref(null);
+
+    // Сессия: initData уходит на сервер один раз, дальше — короткоживущий
+    // ключ, который страница обновляет сама (см. MaxSession в max-bridge.js).
+    const session = bridge.createSession({
+      apiBase: API, apiPrefix: API_PREFIX,
+      onExpired: () => {
+        _es = null; sseOn.value = false;
+        sseLabel.value = "Сессия истекла — закройте и откройте мини-приложение заново";
+      },
+    });
+
+    async function openAiDemo() {
+      try {
+        await session.json("/command", { json: { command: "ai" } });
+        aiResult.value = { text: "Тест отправлен. Вернись в чат бота и нажми «Проверить AI».", cls: "ok" };
+      } catch (e) { aiResult.value = { text: "Ошибка: " + e.message, cls: "err" }; }
+    }
 
     // ── User info ─────────────────────────────────────────────────────────
     const user = computed(() => bridge.user);
@@ -267,16 +296,18 @@ createApp({
 
     function connectSSE() {
       if (!bridge.initData) { sseLabel.value = "initData недоступен"; return; }
-      const url = API + API_PREFIX + "/events?initData=" + encodeURIComponent(bridge.initData);
-      _es = new EventSource(url);
-      _es.addEventListener("connected", (e) => {
-        sseOn.value = true; sseLabel.value = "Подключено";
-        addEv("connected", JSON.parse(e.data));
-      });
+      // Поток открывается по одноразовому билету: в адресе нет ни initData,
+      // ни ключа сессии. Переподключение с новым билетом — внутри session.events().
+      const events = {
+        connected: (data) => { sseOn.value = true; sseLabel.value = "Подключено"; addEv("connected", data); },
+      };
       ["bot_message","chat_message","contact_shared","message_sent"].forEach(t => {
-        _es.addEventListener(t, (e) => addEv(t, JSON.parse(e.data)));
+        events[t] = (data) => addEv(t, data);
       });
-      _es.onerror = () => { sseOn.value = false; sseLabel.value = "Ошибка, переподключение…"; };
+      _es = session.events("/events", {
+        events,
+        onDown: () => { sseOn.value = false; sseLabel.value = "Нет связи, переподключение…"; },
+      });
     }
 
     async function addEv(type, data) {
@@ -296,13 +327,7 @@ createApp({
       if (!text || sending.value) return;
       sending.value = true; sendRes.value = null;
       try {
-        const r = await fetch(API + API_PREFIX + "/send", {
-          method: "POST",
-          headers: { "Content-Type":"application/json", "Authorization":`MaxWebApp ${bridge.initData}` },
-          body: JSON.stringify({ text }),
-        });
-        const d = await r.json();
-        if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+        await session.json("/send", { json: { text } });
         sendRes.value = { text: "✓ Доставлено", cls: "ok" };
         msg.value = "";
         bridge.haptic.notification("success").catch(() => {});
@@ -317,12 +342,7 @@ createApp({
     async function doAuth() {
       profileRes.value = null;
       try {
-        const r = await fetch(API + API_PREFIX + "/auth", {
-          method: "POST",
-          headers: { "Authorization": `MaxWebApp ${bridge.initData}` },
-        });
-        const d = await r.json();
-        if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+        const d = await session.json("/auth", { method: "POST" });
         profileRes.value = { data: d, cls: "ok" };
       } catch(e) { profileRes.value = { text: "Ошибка: " + e.message, cls: "err" }; }
     }
@@ -330,11 +350,7 @@ createApp({
     async function doMe() {
       profileRes.value = null;
       try {
-        const r = await fetch(API + API_PREFIX + "/me", {
-          headers: { "Authorization": `MaxWebApp ${bridge.initData}` },
-        });
-        const d = await r.json();
-        if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+        const d = await session.json("/me");
         profileRes.value = { data: d, cls: "ok" };
       } catch(e) { profileRes.value = { text: "Ошибка: " + e.message, cls: "err" }; }
     }
@@ -350,13 +366,7 @@ createApp({
       contactRes.value = null;
       try {
         const contact = await bridge.requestContact();
-        const r = await fetch(API + API_PREFIX + "/contact", {
-          method: "POST",
-          headers: { "Content-Type":"application/json", "Authorization":`MaxWebApp ${bridge.initData}` },
-          body: JSON.stringify(contact),
-        });
-        const d = await r.json();
-        if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+        const d = await session.json("/contact", { json: contact });
         contactRes.value = { text: "Телефон: " + d.phone, cls: "ok" };
       } catch(e) { contactRes.value = { text: "Ошибка: " + e.message, cls: "err" }; }
     }
@@ -365,10 +375,15 @@ createApp({
     onMounted(() => {
       bridge.backButton.onClick(() => history.back());
       if (bridge.isAvailable && bridge.initData) connectSSE();
+      fetch(API + "/health")
+        .then(r => r.ok ? r.json() : {})
+        .then(status => { aiEnabled.value = status.ai_enabled === true; })
+        .catch(() => {});
     });
 
     return {
       bridge, user, userInitial, userFullName, userMeta,
+      aiEnabled, aiResult, openAiDemo,
       tab,
       sseOn, sseLabel, sseDotClass, events, logEl, toggleSSE,
       msg, sending, sendRes, send,

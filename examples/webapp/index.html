@@ -248,6 +248,19 @@
   <a class="nav-link" href="https://aioscam.readthedocs.io" target="_blank" rel="noopener">📖 Docs</a>
 </nav>
 
+<!-- AI demo: controls run in the bot chat, not automatically on page load. -->
+<section id="ai-demo" hidden>
+  <div class="section-title">🤖 Тест ИИ</div>
+  <div class="row">
+    <div class="row-label">
+      <span>Ответ → память → сброс диалога</span>
+      <small>Покажи кнопки теста, затем вернись в чат бота: 7 → 14 → сброс.</small>
+    </div>
+    <button onclick="doCommand('ai', 'ai-result')">Показать тест в чате</button>
+  </div>
+  <div class="result-box" id="ai-result"></div>
+</section>
+
 <!-- Auth -->
 <section>
   <div class="section-title">Авторизация</div>
@@ -522,6 +535,29 @@
   <div class="log" id="nfc-log"></div>
 </section>
 
+<!-- Camera / microphone (PermissionsManager, MAX Bridge October 2026) -->
+<section>
+  <div class="section-title">Камера и микрофон <span class="platform-badge">Android · Web</span></div>
+  <div class="row">
+    <div class="row-label">
+      <span>Состояние доступа</span>
+      <small>PermissionsManager.init()</small>
+    </div>
+    <button onclick="doPermissionsInit()">Init</button>
+  </div>
+  <div class="row">
+    <div class="row-label">
+      <span>Запросить доступ</span>
+      <small>requestAccess(['camera','mic'], reason)</small>
+    </div>
+    <div class="btn-group">
+      <button onclick="doPermissionsRequest()">Запросить</button>
+      <button class="secondary" onclick="bridge.permissions.openMaxSettings()">Настройки</button>
+    </div>
+  </div>
+  <div class="result-box" id="perm-result"></div>
+</section>
+
 <!-- Screen -->
 <section>
   <div class="section-title">Экран <span class="platform-badge">iOS · Android</span></div>
@@ -552,6 +588,24 @@
 const bridge = new MaxBridge();
 const API_BASE = ""; // same-origin; or set to "https://your-bot.example.com"
 const API_PREFIX = "/api"; // injected by the server at request time — see webapp_bot.py
+
+// ── Session ───────────────────────────────────────────────────────────────
+// initData отправляется на сервер ОДИН раз — в обмен на короткоживущий ключ
+// сессии. Пока страница открыта, ключ обновляется сам; запросы идут через
+// session.json(), поток событий — через session.events() по одноразовому
+// билету. Подробности — в max-bridge.js (класс MaxSession).
+const session = bridge.createSession({
+  apiBase: API_BASE,
+  apiPrefix: API_PREFIX,
+  onExpired: () => {
+    // Продолжить нельзя: страница спала дольше жизни ключа, сервер закрыл
+    // сессию или бот перезапущен без хранилища сессий.
+    setSseState("error", "Сессия истекла — закройте и откройте мини-приложение заново");
+    const btn = document.getElementById("sse-btn");
+    if (btn) btn.textContent = "Подключить";
+    _es = null;
+  },
+});
 
 // ── Init ──────────────────────────────────────────────────────────────────
 
@@ -591,6 +645,10 @@ const API_PREFIX = "/api"; // injected by the server at request time — see web
 
   // Back button → history.back
   bridge.backButton.onClick(() => history.back());
+  fetch(API_BASE + "/health")
+    .then(r => r.ok ? r.json() : {})
+    .then(status => { document.getElementById("ai-demo").hidden = status.ai_enabled !== true; })
+    .catch(() => {});
 })();
 
 // ── SSE ───────────────────────────────────────────────────────────────────
@@ -611,30 +669,26 @@ function toggleSSE() {
 
 function connectSSE() {
   if (_es) return;
-  const initData = bridge.initData;
-  if (!initData) {
+  if (!bridge.initData) {
     setSseState("error", "initData недоступен");
     return;
   }
-  // EventSource не поддерживает заголовки → передаём initData через query
-  const url = API_BASE + API_PREFIX + "/events?initData=" + encodeURIComponent(initData);
-  _es = new EventSource(url);
-
-  _es.addEventListener("connected", (e) => {
-    setSseState("connected", "Подключено");
-    addEvent("connected", JSON.parse(e.data));
-  });
-
-  const sseEvents = ["bot_message", "chat_message", "contact_shared", "message_sent"];
-  sseEvents.forEach(type => {
-    _es.addEventListener(type, (e) => {
-      addEvent(type, JSON.parse(e.data));
-    });
-  });
-
-  _es.onerror = () => {
-    setSseState("error", "Ошибка соединения, переподключение...");
+  // EventSource не умеет слать заголовки. Вместо initData в адресе (он попал
+  // бы в журнал веб-сервера) session.events() берёт у сервера одноразовый
+  // билет и сам переподключается с новым, если связь оборвалась.
+  const events = {
+    connected: (data) => {
+      setSseState("connected", "Подключено");
+      addEvent("connected", data);
+    },
   };
+  ["bot_message", "chat_message", "contact_shared", "message_sent"].forEach(type => {
+    events[type] = (data) => addEvent(type, data);
+  });
+  _es = session.events("/events", {
+    events,
+    onDown: () => setSseState("error", "Нет связи, переподключение..."),
+  });
 }
 
 function setSseState(state, text) {
@@ -682,16 +736,7 @@ async function doSend() {
 
   input.disabled = true;
   try {
-    const resp = await fetch(API_BASE + API_PREFIX + "/send", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `MaxWebApp ${bridge.initData}`,
-      },
-      body: JSON.stringify({ text }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || "Server error " + resp.status);
+    await session.json("/send", { json: { text } });
     show(el, "✓ Отправлено в чат", "ok");
     input.value = "";
     bridge.haptic.notification("success").catch(() => {});
@@ -705,19 +750,10 @@ async function doSend() {
 
 // ── Commands (/api/command) ───────────────────────────────────────────────
 
-async function doCommand(cmd) {
-  const el = document.getElementById("command-result");
+async function doCommand(cmd, resultId = "command-result") {
+  const el = document.getElementById(resultId);
   try {
-    const resp = await fetch(API_BASE + API_PREFIX + "/command", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `MaxWebApp ${bridge.initData}`,
-      },
-      body: JSON.stringify({ command: cmd }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || "Server error " + resp.status);
+    const data = await session.json("/command", { json: { command: cmd } });
     show(el, `✓ /${cmd} → ${data.text}`, "ok");
     bridge.haptic.notification("success").catch(() => {});
   } catch (e) {
@@ -730,11 +766,7 @@ async function doCommand(cmd) {
 async function doLoadMe() {
   const el = document.getElementById("me-result");
   try {
-    const resp = await fetch(API_BASE + API_PREFIX + "/me", {
-      headers: { "Authorization": `MaxWebApp ${bridge.initData}` },
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || "Server error " + resp.status);
+    const data = await session.json("/me");
     show(el, JSON.stringify(data, null, 2), "ok");
   } catch (e) {
     show(el, "Ошибка: " + e.message, "err");
@@ -746,7 +778,9 @@ async function doLoadMe() {
 async function doAuth() {
   const el = document.getElementById("auth-result");
   try {
-    const data = await bridge.authenticate(API_BASE + API_PREFIX + "/auth");
+    // Сервер уже проверил initData при открытии сессии; здесь он просто
+    // возвращает пользователя, которому принадлежит сессия.
+    const data = await session.json("/auth", { method: "POST" });
     show(el, JSON.stringify(data, null, 2), "ok");
   } catch (e) {
     show(el, "Ошибка: " + e.message, "err");
@@ -760,16 +794,7 @@ async function doRequestContact() {
   try {
     const contact = await bridge.requestContact();
     // Send to server for server-side hash validation
-    const resp = await fetch(API_BASE + API_PREFIX + "/contact", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `MaxWebApp ${bridge.initData}`,
-      },
-      body: JSON.stringify(contact),
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || "Server error");
+    const data = await session.json("/contact", { json: contact });
     show(el, "Телефон: " + data.phone, "ok");
   } catch (e) {
     show(el, "Ошибка: " + e.message, "err");
@@ -895,6 +920,32 @@ async function doNfcEmulate() {
     show(el, "status: " + r.status, "ok");
   } catch (e) {
     show(el, "Ошибка: " + e.message, "err");
+  }
+}
+
+// ── Camera / microphone ───────────────────────────────────────────────────
+
+async function doPermissionsInit() {
+  const el = document.getElementById("perm-result");
+  try {
+    await bridge.permissions.init();
+    const p = bridge.permissions;
+    show(el, JSON.stringify({
+      cameraAvailable: p.isCameraAvailable, cameraGranted: p.isCameraGranted,
+      micAvailable: p.isMicAvailable, micGranted: p.isMicGranted,
+    }, null, 2), "ok");
+  } catch (e) {
+    show(el, "Ошибка: " + (e.message || JSON.stringify(e)), "err");
+  }
+}
+
+async function doPermissionsRequest() {
+  const el = document.getElementById("perm-result");
+  try {
+    const info = await bridge.permissions.requestAccess(["camera", "mic"], "Демонстрация доступа к камере");
+    show(el, JSON.stringify(info, null, 2), "ok");
+  } catch (e) {
+    show(el, "Ошибка: " + (e.message || JSON.stringify(e)), "err");
   }
 }
 
