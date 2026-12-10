@@ -1,0 +1,10 @@
+# The sdist carries the tests, so it must carry what they run: helper modules,
+# the page-side JS checks, the examples and their locales.
+#
+# Patterns list file types on purpose. Do not replace them with "graft":
+# a working tree may hold examples/.env and local databases next to the examples.
+recursive-include tests *.py *.js
+recursive-include examples *.py *.md *.html *.js *.txt
+recursive-include locales *.json
+global-exclude *.py[cod]
+prune tests/__pycache__
