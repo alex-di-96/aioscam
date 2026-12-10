@@ -7,7 +7,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from aioscam.client.response import Response
 from aioscam.enums import HttpMethod
 
 if TYPE_CHECKING:

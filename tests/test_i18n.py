@@ -78,6 +78,14 @@ class TestI18nLocaleDetection:
         event = self._make_event(user_locale="en", data={"locale": "ru"})
         assert self.i18n.get_locale(event) == "ru"
 
+    def test_manual_choice_beats_the_locale_of_a_real_update(self):
+        from aioscam.dispatcher.event import EventContext
+        from aioscam.types import Update
+
+        update = Update(update_type="message_created", timestamp=1, user_locale="ru")
+        assert self.i18n.get_locale(EventContext(update, None)) == "ru"
+        assert self.i18n.get_locale(EventContext(update, None, data={"locale": "en"})) == "en"
+
     def test_default_locale_fallback(self):
         """Should fallback to default locale if not found"""
         event = self._make_event(user_locale="unknown")

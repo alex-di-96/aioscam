@@ -123,7 +123,6 @@ class Router:
         Decorator for message edited events
         """
         def decorator(func: Callable) -> Callable:
-            handler = MessageHandler(func, list(filters))
             # Store separately for event type routing
             if 'message_edited' not in self._event_handlers:
                 self._event_handlers['message_edited'] = []

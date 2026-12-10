@@ -339,6 +339,45 @@ class TestDispatcherStateInjection:
 
 # ─── Dispatcher.stop_polling / stop_webhook ──────────────────────────────────
 
+class TestRawUpdate:
+    @pytest.mark.asyncio
+    async def test_fields_max_did_not_send_are_absent(self):
+        # The documented way to read attachments must not meet a None.
+        seen = []
+        dp, router = Dispatcher(), Router()
+
+        @router.message_created()
+        async def handler(event):
+            raw = event.data["raw_update"]
+            seen.append((raw, raw.get("message", {}).get("body", {}).get("attachments", [])))
+
+        dp.include_router(router)
+        await dp.feed_update(MagicMock(), Update(update_type="message_created", timestamp=1, message={
+            "recipient": {"chat_id": 1, "chat_type": "dialog"}, "body": {"mid": "m", "text": "hi"},
+        }))
+        raw, attachments = seen[0]
+        assert attachments == []
+        assert raw["message"]["body"] == {"mid": "m", "text": "hi"}
+        assert "callback" not in raw and "payload" not in raw
+
+    @pytest.mark.asyncio
+    async def test_attachment_type_is_a_plain_string(self):
+        seen = []
+        dp, router = Dispatcher(), Router()
+
+        @router.message_created()
+        async def handler(event):
+            seen.extend(event.data["raw_update"]["message"]["body"]["attachments"])
+
+        dp.include_router(router)
+        await dp.feed_update(MagicMock(), Update(update_type="message_created", timestamp=1, message={
+            "recipient": {"chat_id": 1, "chat_type": "dialog"},
+            "body": {"mid": "m", "attachments": [{"type": "image", "payload": {"token": "t"}}]},
+        }))
+        assert seen == [{"type": "image", "payload": {"token": "t"}}]
+        assert type(seen[0]["type"]) is str and f"{seen[0]['type']}" == "image"
+
+
 class TestDispatcherControls:
     @pytest.mark.asyncio
     async def test_stop_polling_sets_flag(self):

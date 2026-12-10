@@ -3,7 +3,7 @@ Deep linking utilities
 """
 
 import re
-from urllib.parse import urlencode, parse_qs, urlparse, quote, unquote
+from urllib.parse import parse_qs, urlparse, quote, unquote
 
 # Documented limits (dev.max.ru): a ?start= payload longer than 128 characters
 # is not passed to the bot at all; a ?startapp= payload may hold up to 512
@@ -73,7 +73,12 @@ def create_webapp_deep_link(bot_username: str, payload: str = "") -> str:
 def create_group_deep_link(bot_username: str, group_id: int, payload: str = "") -> str:
     """
     Create deep link for adding bot to group
-    
+
+    The ``add_to_group`` format is not described on dev.max.ru (MAX documents
+    ``?start=`` and ``?startapp=`` for bots), so its behaviour is unconfirmed.
+    The payload is not delivered with ``bot_added``: that update carries only
+    ``chat_id`` and ``is_channel``.
+
     Args:
         bot_username: Bot username
         group_id: Group ID

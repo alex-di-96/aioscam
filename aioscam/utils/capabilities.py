@@ -119,7 +119,7 @@ class BotCapabilities:
 
         raw_cmds = me.get("commands") or []
         caps.commands = [
-            CommandInfo(name=c["name"], description=c.get("description", ""))
+            CommandInfo(name=c["name"], description=c.get("description") or "")
             for c in raw_cmds
             if isinstance(c, dict) and "name" in c
         ]

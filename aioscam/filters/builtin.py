@@ -337,12 +337,12 @@ class StateFilter(BaseFilter):
                     matches = current_state == expected
 
                 if matches:
-                    logger.debug(f"StateFilter: PASSED")
+                    logger.debug("StateFilter: PASSED")
                     return FilterResult(passed=True, data={})
                 else:
-                    logger.debug(f"StateFilter: FAILED")
+                    logger.debug("StateFilter: FAILED")
             else:
-                logger.debug(f"StateFilter: current_state is None")
+                logger.debug("StateFilter: current_state is None")
 
             return FilterResult(passed=False)
         except Exception as e:

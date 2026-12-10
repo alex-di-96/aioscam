@@ -3,13 +3,13 @@ Event context wrapper
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from aioscam.bot import Bot
+from aioscam.types.attachment import parse_attachment
+from aioscam.types.user import User
 
 if TYPE_CHECKING:
-    from aioscam.types.keyboard import InlineKeyboard
-    from aioscam.types.user import User
     from aioscam.types.chat import Chat
     from aioscam.types.message import Message
 
@@ -82,7 +82,10 @@ class EventContext:
         elif hasattr(self.event, 'callback'):
             cb = self.event.callback
             if isinstance(cb, dict) and 'user' in cb:
-                return cb['user']
+                user = cb['user']
+                # Update keeps the callback as received; handlers get a User,
+                # the same type a message sender has.
+                return User.model_validate(user) if isinstance(user, dict) else user
             elif hasattr(cb, 'user'):
                 return cb.user
         
@@ -217,8 +220,6 @@ class EventContext:
                     return payload
                 # If payload is a dict with buttons, we need the clicked button's data
                 if isinstance(payload, dict):
-                    buttons = payload.get('buttons', [])
-                    # Return the first button's payload (callback_data)
                     # In real API the clicked button's data is sent separately
                     clicked_payload = payload.get('payload') or payload.get('callback_data')
                     if clicked_payload:
@@ -328,7 +329,9 @@ class EventContext:
         Answer callback and hide keyboard (one_time_keyboard behavior)
 
         Edits the message removing the keyboard, similar to Telegram's
-        one_time_keyboard=True but for inline keyboards.
+        one_time_keyboard=True but for inline keyboards. The other attachments
+        of the message (photo, file, ...) are kept: MAX replaces the whole
+        attachment list on edit, so they are sent back by their tokens.
 
         Args:
             text: New text (keeps original if None)
@@ -338,18 +341,39 @@ class EventContext:
 
         Returns:
             Edit result
+
+        Raises:
+            ValueError: the event has no message to edit, or the message has an
+                attachment that cannot be sent back (it carries no token).
         """
         # Get message_id from event
         message_id = None
+        attachments: Any = None
         if self.message:
             msg = self.message
             if hasattr(msg, 'body') and msg.body:
                 message_id = getattr(msg.body, 'mid', None)
+                attachments = getattr(msg.body, 'attachments', None)
             elif isinstance(msg, dict):
                 message_id = msg.get('body', {}).get('mid')
+                attachments = msg.get('body', {}).get('attachments')
 
         if not message_id:
             raise ValueError("Cannot determine message_id to edit")
+
+        kept: List[Dict[str, Any]] = []
+        for attachment in attachments if isinstance(attachments, list) else []:
+            attachment = parse_attachment(attachment)
+            kind = getattr(attachment.type, 'value', attachment.type)
+            if kind == "inline_keyboard":
+                continue
+            request = attachment.to_request()
+            if request is None:
+                raise ValueError(
+                    f"Cannot keep the {kind!r} attachment while changing the keyboard; "
+                    "call bot.edit_message() with the attachments the message should have"
+                )
+            kept.append(request)
 
         # Get original text if not provided
         if text is None:
@@ -360,15 +384,17 @@ class EventContext:
                 elif isinstance(msg, dict):
                     text = msg.get('body', {}).get('text', '')
             if not text:
-                text = "✅"
+                # A message must not become empty; one with attachments does not.
+                text = None if kept else "✅"
 
-        # Edit message without keyboard
-        return await self.bot.edit_message(
-            message_id=message_id,
-            text=text,
-            keyboard=keyboard,
-            **({"format": format} if format is not None else {}),
-        )
+        # Only what is set is passed on, as before: a Bot subclass or a test
+        # double with a narrower edit_message() keeps working.
+        extra: Dict[str, Any] = {}
+        if kept:
+            extra["attachments"] = kept
+        if format is not None:
+            extra["format"] = format
+        return await self.bot.edit_message(message_id=message_id, text=text, keyboard=keyboard, **extra)
 
     async def hide_keyboard(self, text: Optional[str] = None, format: Optional[str] = None) -> Any:
         """

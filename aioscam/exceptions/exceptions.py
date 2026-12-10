@@ -10,7 +10,7 @@ Subclasses that know the likely cause set a sensible default hint;
 pass ``hint=`` explicitly to override it at the raise site.
 """
 
-from typing import Optional
+from typing import Optional, Union
 
 
 class AioScamError(Exception):
@@ -43,7 +43,9 @@ class ApiError(AioScamError):
     Error raised when Max API returns an error response.
 
     Attributes:
-        code: Error code from API
+        code: Error code from API — a string such as ``"not.found"`` or
+              ``"chat.denied"``; may be absent. MAX asks to tell errors apart
+              by this field, not by the message text.
         message: Error description
         response: Raw API response
     """
@@ -51,7 +53,7 @@ class ApiError(AioScamError):
     def __init__(
         self,
         message: str,
-        code: Optional[int] = None,
+        code: Optional[Union[str, int]] = None,
         response: Optional[dict] = None,
         hint: str = "",
     ):
@@ -117,8 +119,8 @@ class RetryAfter(ApiError):
     def __init__(
         self,
         message: str,
-        retry_after: int,
-        code: Optional[int] = None,
+        retry_after: float,
+        code: Optional[Union[str, int]] = None,
         response: Optional[dict] = None,
     ):
         super().__init__(
@@ -136,7 +138,7 @@ class UnauthorizedError(ApiError):
     def __init__(
         self,
         message: str,
-        code: Optional[int] = None,
+        code: Optional[Union[str, int]] = None,
         response: Optional[dict] = None,
         hint: str = "",
     ):
@@ -154,7 +156,7 @@ class ForbiddenError(ApiError):
     def __init__(
         self,
         message: str,
-        code: Optional[int] = None,
+        code: Optional[Union[str, int]] = None,
         response: Optional[dict] = None,
         hint: str = "",
     ):
@@ -172,7 +174,7 @@ class NotFoundError(ApiError):
     def __init__(
         self,
         message: str,
-        code: Optional[int] = None,
+        code: Optional[Union[str, int]] = None,
         response: Optional[dict] = None,
         hint: str = "",
     ):

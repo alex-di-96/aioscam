@@ -746,8 +746,13 @@ class Dispatcher(Router):
                 return
 
             # Create event context with shared data dict
+            # The parsed update as plain JSON values under the model field names
+            # (message.from_user, body.entities). A field whose value is None is
+            # absent, so raw.get("message", {}).get("body", {}) works, and an
+            # attachment type is the string "image", not an enum member.
             context = EventContext(event, bot, data={
-                'raw_update': update.model_dump() if hasattr(update, 'model_dump') else {}
+                'raw_update': (update.model_dump(mode="json", exclude_none=True)
+                               if hasattr(update, 'model_dump') else {})
             })
 
             # Process based on type

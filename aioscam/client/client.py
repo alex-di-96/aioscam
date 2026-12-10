@@ -19,7 +19,7 @@ import aiofiles
 from aioscam.certs import create_ssl_context
 from aioscam.client.request import RequestBuilder
 from aioscam.client.response import Response
-from aioscam.enums import ApiPath, HttpMethod
+from aioscam.enums import HttpMethod
 from aioscam.exceptions import (
     ApiError,
     DownloadTooLargeError,
@@ -61,6 +61,11 @@ def _fit_upload_name(filename: str, limit: int = 200) -> str:
     stem, ext = os.path.splitext(filename)
     ext = ext[:limit - 1]
     return stem[:limit - len(ext)] + ext
+
+
+# Error codes named on dev.max.ru ("Результат выполнения запроса") for the
+# methods that answer HTTP 200 with "success": false.
+_STATUS_BY_ERROR_CODE = {"not.found": 404, "chat.denied": 403}
 
 
 def _parse_json(text: str) -> Any:
@@ -340,13 +345,20 @@ class AioScamClient:
         payload = response.result if isinstance(response.result, dict) else {}
         error_msg = payload.get("message") or payload.get("description") or error_msg
 
-        if response.status_code == 401:
+        status = response.status_code
+        code = response.code
+        if status is not None and 200 <= status < 300 and isinstance(code, str):
+            # Some methods report a refusal as HTTP 200 with "success": false;
+            # there the error code is the only thing that tells what happened.
+            status = _STATUS_BY_ERROR_CODE.get(code, status)
+
+        if status == 401:
             raise UnauthorizedError(error_msg, code=response.code, response=response.result)
-        elif response.status_code == 403:
+        elif status == 403:
             raise ForbiddenError(error_msg, code=response.code, response=response.result)
-        elif response.status_code == 404:
+        elif status == 404:
             raise NotFoundError(error_msg, code=response.code, response=response.result)
-        elif response.status_code == 429:
+        elif status == 429:
             retry_after = payload.get("retry_after")
             if retry_after is None:
                 headers = {k.lower(): v for k, v in (response.headers or {}).items()}

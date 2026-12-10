@@ -174,7 +174,9 @@ def _resolve_env_mode(env_mode: Optional[str] = None) -> EnvMode:
     try:
         return EnvMode(mode)
     except ValueError:
-        logging.warning(f"Invalid AIOSCAM_ENV={mode!r}, defaulting to 'prod'")
+        # Not logging.warning(): on a root logger without handlers it calls
+        # basicConfig() and the application's own logging setup stops working.
+        logging.getLogger(__name__).warning("Invalid AIOSCAM_ENV=%r, defaulting to 'prod'", mode)
         return EnvMode.PROD
 
 

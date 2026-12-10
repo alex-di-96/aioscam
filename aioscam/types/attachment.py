@@ -123,6 +123,17 @@ class Attachment(MaxObject):
             return self.payload.get("token")
         return None
 
+    def to_request(self) -> Optional[Dict[str, Any]]:
+        """
+        The form in which this received attachment can be sent again, or None
+        when it cannot. MAX lets a message reuse an existing attachment by its
+        token (image, video, audio, file).
+        """
+        token = self.get_token()
+        if not token:
+            return None
+        return {"type": getattr(self.type, "value", self.type), "payload": {"token": token}}
+
 
 class Image(Attachment):
     """Image attachment (incoming)"""
@@ -148,9 +159,9 @@ class Video(Attachment):
     height: Optional[int] = None
     duration: Optional[int] = None
     thumbnail: Optional[Union[str, dict]] = None
-    # "video" or "video_message" (a recorded round/video message). Present in
-    # the official Go SDK since v2.4.6; not yet in the public docs, so treat
-    # it as optional and do not send it.
+    # "video" or "video_message" (a recorded round/video message). Known only
+    # from the official Go SDK v2.4.6–v2.5.0; v3 dropped it and the public docs
+    # and schema never had it, so treat it as optional and do not send it.
     video_type: Optional[str] = None
 
     @property
@@ -196,6 +207,10 @@ class Sticker(Attachment):
         if isinstance(self.payload, dict):
             return self.payload.get("code")
         return None
+
+    def to_request(self) -> Optional[Dict[str, Any]]:
+        code = self.get_code()
+        return {"type": "sticker", "payload": {"code": code}} if code else None
 
 
 class Contact(Attachment):
@@ -301,6 +316,11 @@ class Contact(Attachment):
             return False
         return True
 
+    def to_request(self) -> Optional[Dict[str, Any]]:
+        payload = {"vcf_info": self.vcf_info, "contact_id": self.user_id}
+        payload = {key: value for key, value in payload.items() if value is not None}
+        return {"type": "contact", "payload": payload} if payload else None
+
 
 class Location(Attachment):
     """Location attachment (incoming)"""
@@ -308,10 +328,21 @@ class Location(Attachment):
     latitude: Optional[float] = None
     longitude: Optional[float] = None
 
+    def to_request(self) -> Optional[Dict[str, Any]]:
+        if self.latitude is None or self.longitude is None:
+            return None
+        return {"type": "location", "latitude": self.latitude, "longitude": self.longitude}
+
 
 class Share(Attachment):
     """Share attachment — forwarded message link (incoming)"""
     type: AttachmentType = AttachmentType.SHARE
+
+    def to_request(self) -> Optional[Dict[str, Any]]:
+        token, url = self.get_token(), self.get_url()
+        if token:
+            return {"type": "share", "payload": {"token": token}}
+        return {"type": "share", "payload": {"url": url}} if url else None
 
 
 # ── Upload result (legacy / low-level) ───────────────────────────────────────

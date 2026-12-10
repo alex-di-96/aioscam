@@ -2,7 +2,7 @@
 HTTP Response wrapper
 """
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from pydantic import BaseModel
 
 
@@ -32,8 +32,8 @@ class Response(BaseModel):
         return None
     
     @property
-    def code(self) -> Optional[int]:
-        """Get error code if present"""
+    def code(self) -> Optional[Union[str, int]]:
+        """Get error code if present (MAX sends a string such as "not.found")"""
         if self.error and isinstance(self.result, dict):
             return self.result.get("code")
         return None

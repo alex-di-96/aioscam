@@ -146,8 +146,8 @@ class I18n:
         Detect user locale from event
 
         Priority:
-        1. event.user_locale (from Max API)
-        2. event.data.get('locale') (manually set)
+        1. event.data.get('locale') (manually set — the user's own choice)
+        2. event.user_locale (from Max API)
         3. default_locale
 
         Args:
@@ -156,15 +156,15 @@ class I18n:
         Returns:
             Locale string (e.g., "ru", "en")
         """
-        # Try event.user_locale (from Max API update)
-        if hasattr(event, 'event') and hasattr(event.event, 'user_locale'):
-            locale = event.event.user_locale
-            if locale and locale in self._translations:
-                return locale
-
         # Try event.data['locale'] (manually set via FSM or middleware)
         if hasattr(event, 'data') and isinstance(event.data, dict):
             locale = event.data.get('locale')
+            if locale and locale in self._translations:
+                return locale
+
+        # Try event.user_locale (from Max API update)
+        if hasattr(event, 'event') and hasattr(event.event, 'user_locale'):
+            locale = event.event.user_locale
             if locale and locale in self._translations:
                 return locale
 

@@ -533,6 +533,8 @@ class Bot:
         message_ids: Optional[List[str]] = None,
         from_time: Optional[int] = None,
         to_time: Optional[int] = None,
+        before: Optional[int] = None,
+        after: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Get messages by chat or IDs using the official count/time parameters.
@@ -546,6 +548,13 @@ class Bot:
             message_ids: Fetch these message IDs (comma-separated on the wire).
             from_time: Upper time bound in Unix milliseconds (API field "from").
             to_time: Lower time bound in Unix milliseconds (API field "to").
+            before: Messages before this Unix-millisecond timestamp (API field "before").
+            after: Messages after this Unix-millisecond timestamp (API field "after").
+
+        The OpenAPI schema marks ``from``/``to`` as deprecated in favour of
+        ``before``/``after`` and Go SDK v3 sends only the new pair, while the
+        dev.max.ru method page still lists only ``from``/``to``. Both pairs are
+        passed through unchanged.
 
         Returns:
             List of messages
@@ -566,6 +575,10 @@ class Bot:
             params["from"] = from_time
         if to_time is not None:
             params["to"] = to_time
+        if before is not None:
+            params["before"] = before
+        if after is not None:
+            params["after"] = after
 
         response = await self._client.request(
             ApiPath.GET_MESSAGES.value,
@@ -618,11 +631,13 @@ class Bot:
 
     async def send_comment(
         self, message_id: str, text: str, *, format: Optional[str] = None, reply_to_mid: Optional[str] = None,
+        disable_link_preview: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Publish a comment; requires read_all_messages/write and comments enabled."""
         response = await self._client.request(
             self._comments_path(message_id), method=HttpMethod.POST,
             body=self._comment_body(text, format, reply_to_mid),
+            **({} if disable_link_preview is None else {"params": {"disable_link_preview": disable_link_preview}}),
         )
         return response.result
 
@@ -839,6 +854,10 @@ class Bot:
         Path: GET /chats/{chatLink} (official Max SDK pattern) —
         the trailing "@name" part of the link is used as the path segment.
 
+        Not part of the published contract: the path is absent from the
+        OpenAPI schema and the official TypeScript SDK dropped the call as
+        unsupported. The request is still sent; expect the server to refuse it.
+
         Args:
             link: Chat public link ("https://max.ru/group" / "@group" / "group")
 
@@ -925,6 +944,10 @@ class Bot:
 
         Path: DELETE /chats/{chat_id} (official Max SDK pattern)
 
+        Not part of the published contract: the path is absent from the
+        OpenAPI schema and Go SDK v3 removed the call. The request is still
+        sent; expect the server to refuse it.
+
         Args:
             chat_id: Chat ID
 
@@ -968,6 +991,12 @@ class Bot:
             Operation result; may contain ``failed_user_ids`` and
             ``failed_user_details`` (``error_code`` such as
             ``add.participant.privacy`` / ``add.participant.not.found``)
+
+        Raises:
+            ApiError: MAX answers a refusal with HTTP 200 and
+                ``"success": false``. ``exc.code`` is the error code and
+                ``exc.response`` keeps ``failed_user_ids`` /
+                ``failed_user_details``.
         """
         user_ids = list(user_ids)
         if not 1 <= len(user_ids) <= 100:
@@ -1808,13 +1837,12 @@ class Bot:
         Get webhook subscriptions
 
         Returns:
-            List of subscription URLs
+            List of subscriptions, each ``{"url", "time", "update_types"}``
         """
         response = await self._client.request(
             ApiPath.GET_SUBSCRIPTIONS.value,
             method=HttpMethod.GET,
         )
-        # API returns: {"subscriptions": ["url1", "url2", ...]}
         result = response.result or {}
         if isinstance(result, dict):
             return result.get("subscriptions", [])

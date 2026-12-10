@@ -6,9 +6,10 @@ Raw API field names (user_id, mid, seq) are supported via aliases.
 """
 
 from typing import Optional, Dict, Any, List, Literal
+from pydantic import field_validator
 from aioscam.types.base import MaxObject
 from aioscam.types.user import User
-from aioscam.types.message import Message, MessageBody, Recipient
+from aioscam.types.message import Message, Recipient
 
 
 class MessageCreated(MaxObject):
@@ -73,6 +74,16 @@ class Update(MaxObject):
 
     # Compatibility field
     update_id: Optional[int] = None
+
+    @field_validator("callback")
+    @classmethod
+    def _callback_user_is_a_user(cls, value):
+        # EventContext.from_user builds a User from callback["user"]; a malformed
+        # one must be rejected here, like a malformed message sender, so that
+        # the update is skipped instead of failing later inside dispatching.
+        if isinstance(value, dict) and value.get("user") is not None:
+            User.model_validate(value["user"])
+        return value
 
     def __init__(self, **data):
         # Generate update_id from timestamp if not present
