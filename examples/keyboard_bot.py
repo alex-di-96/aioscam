@@ -168,7 +168,7 @@ async def handle_callback(event):
         "cart":     "🛒 Корзина пуста",
         "profile":  "👤 Профиль недоступен",
         "contacts": "📞 +7 (000) 000-00-00",
-        "help_menu": "❓ Список команд: /start /menu /reply /hide",
+        "help_menu": "❓ Список команд: /start /menu /hide /types",
     }
     reply = responses.get(callback_data, f"🔘 Нажата кнопка: {callback_data}")
 

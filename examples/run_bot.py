@@ -7,21 +7,19 @@ Usage:
     python run_bot.py
 
     # Override environment mode
-    Aioscam_ENV=debug python run_bot.py   # Full debug logging
-    Aioscam_ENV=test python run_bot.py    # Test mode (warnings)
-    Aioscam_ENV=prod python run_bot.py    # Production (errors only)
+    AIOSCAM_ENV=debug python run_bot.py   # Full debug logging
+    AIOSCAM_ENV=test python run_bot.py    # Test mode (warnings)
+    AIOSCAM_ENV=prod python run_bot.py    # Production (errors only)
 
-    # Or use convenience scripts:
-    python run_bot.py --debug    # Same as Aioscam_ENV=debug
-    python run_bot.py --test     # Same as Aioscam_ENV=test
-    python run_bot.py --prod     # Same as Aioscam_ENV=prod
+    # Or pass it as an argument:
+    python run_bot.py --env debug    # Same as AIOSCAM_ENV=debug
+    python run_bot.py --env test     # Same as AIOSCAM_ENV=test
+    python run_bot.py --env prod     # Same as AIOSCAM_ENV=prod
 """
 
 import argparse
 import asyncio
 import os
-import sys
-import fcntl
 
 from demo_bot import main as bot_main, PID_FILE, _check_single_instance
 
@@ -31,7 +29,7 @@ def parse_args():
     parser.add_argument(
         "--env",
         choices=["debug", "test", "prod"],
-        help="Environment mode (overrides Aioscam_ENV)",
+        help="Environment mode (overrides AIOSCAM_ENV)",
     )
     return parser.parse_args()
 
@@ -43,8 +41,7 @@ if __name__ == "__main__":
     
     # Set environment variable if specified
     if args.env:
-        import os
-        os.environ["Aioscam_ENV"] = args.env
+        os.environ["AIOSCAM_ENV"] = args.env
     
     try:
         asyncio.run(bot_main())

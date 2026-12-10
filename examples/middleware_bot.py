@@ -47,7 +47,6 @@ import time
 
 from aioscam import Bot, Dispatcher, Router, Command, BotCommand
 from aioscam.middleware.base import BaseMiddleware
-from aioscam.middleware.manager import StateGuardMiddleware
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s | %(message)s")
 logger = logging.getLogger(__name__)
@@ -126,6 +125,7 @@ router.add_middleware(ErrorHandlerMiddleware(notify_user=True))
 #
 # Uncomment to enable:
 #
+# from aioscam.middleware.manager import StateGuardMiddleware
 # router.add_middleware(StateGuardMiddleware(hints={
 #     "MyState:waiting_name": "ваше имя",
 # }))

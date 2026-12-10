@@ -8,7 +8,8 @@ DEMONSTRATES
   • dp.include_router()             — registration order is routing priority
   • F.text magic filter             — access event.text with magic_filter.F
   • F.text.func(lambda)             — custom predicate on text content
-  • F.text.contains(list)           — match if text contains any of the strings
+  • F.text.contains(a) | F.text.contains(b) — match if text contains any of the strings
+  • ~F.text.startswith("/")         — negation: keep commands out of a keyword handler
   • F.text == "exact"               — exact text match
 
 COMMANDS
@@ -89,13 +90,17 @@ async def cmd_settings(event):
     await event.answer("⚙️ Настройки")
 
 
-@user_router.message_created(F.text.contains(["помощь", "help"]))
+@user_router.message_created(
+    ~F.text.startswith("/") & (F.text.contains("помощь") | F.text.contains("help"))
+)
 async def help_keyword_handler(event):
     """
     Match messages that contain 'помощь' OR 'help' (case-sensitive).
 
-    F.text.contains(list) checks whether any item from the list appears
-    as a substring of event.text.
+    F.text.contains() takes one string; alternatives are combined with `|`.
+    (A list argument never matches.) Commands are excluded: this router is
+    checked before common_router, so without `~F.text.startswith("/")` the
+    text "/help" would be answered here and never reach the /help command.
     """
     await event.answer("💡 Для помощи используйте /help")
 

@@ -43,7 +43,6 @@ import logging
 
 from aioscam import Bot, Dispatcher, Router, Command, BotCommand
 from aioscam import GetMe, SendMessage, GetUpdates
-from aioscam.enums import ParseMode
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -81,7 +80,7 @@ async def cmd_me(event):
 
     await event.answer(
         f"🤖 **Bot Info (via GetMe())**\n\n"
-        f"ID: {me.get('id')}\n"
+        f"ID: {me.get('user_id')}\n"
         f"Username: {me.get('username')}\n"
         f"Name: {me.get('first_name')}"
     )
@@ -96,7 +95,7 @@ async def cmd_send(event):
         format="markdown",
     )
 
-    result = await event.bot.execute(method)
+    await event.bot.execute(method)
 
     await event.answer(
         f"✅ Сообщение отправлено!\n\n"

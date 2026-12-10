@@ -17,7 +17,7 @@ SETUP
   export MAX_BOT_TOKEN=your_token_here
   python deep_link_test_bot.py
 """
-import asyncio, logging, sys
+import asyncio, logging
 from aioscam import Bot, Dispatcher, Router
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')

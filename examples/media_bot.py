@@ -62,7 +62,7 @@ try:
 except ImportError:
     HAS_PIL = False
 
-from aioscam import Bot, Dispatcher, Router, Command, F, BotCommand
+from aioscam import Bot, Dispatcher, Router, Command, BotCommand
 from aioscam import InputMedia, InputMediaBuffer, UploadType
 from aioscam.enums import ParseMode
 

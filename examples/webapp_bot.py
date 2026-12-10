@@ -59,6 +59,7 @@ WebApp Bot — Max mini-app полный пример с двусторонне�
   export MAX_BOT_TOKEN=your_token_here
   export WEBAPP_URL=https://your-app.example.com
   export WEBAPP_ORIGIN=https://your-app.example.com
+  export API_HOST=127.0.0.1             # use a reverse proxy for public HTTPS
   export API_PORT=8080
   export WEBAPP_API_PREFIX=/api          # optional — move off /api for stronger masking
   export WEBAPP_SESSION_KEY_TTL=900      # optional — seconds a session key lives (see build_sessions)
@@ -99,6 +100,7 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN   = os.environ.get("MAX_BOT_TOKEN", "")
 WEBAPP_URL  = os.environ.get("WEBAPP_URL",    "https://your-app.example.com")
 WEBAPP_ORIGIN = os.environ.get("WEBAPP_ORIGIN", "*")
+API_HOST    = os.environ.get("API_HOST", "127.0.0.1")
 API_PORT    = int(os.environ.get("API_PORT",   "8080"))
 API_PREFIX  = os.environ.get("WEBAPP_API_PREFIX", "/api")  # move off /api for stronger masking
 MAX_BODY    = 64 * 1024  # 64 KB
@@ -723,7 +725,7 @@ async def _run_demo():
     )
     caps.log_report(logger)
 
-    logger.info(f"API server: http://0.0.0.0:{API_PORT}")
+    logger.info(f"API server: http://{API_HOST}:{API_PORT}")
 
     dp.include_router(router)
 
@@ -731,7 +733,7 @@ async def _run_demo():
     runner  = web.AppRunner(web_app)
     try:
         await runner.setup()
-        site = web.TCPSite(runner, "0.0.0.0", API_PORT)
+        site = web.TCPSite(runner, API_HOST, API_PORT)
         await site.start()
         logger.info("Ready.")
         await dp.start_polling(bot)

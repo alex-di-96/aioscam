@@ -434,7 +434,7 @@ await state.set_state(None)
 - `process_name` (строки 1064-1069) — шаг 1
 - `process_age` (строки 1072-1082) — шаг 2
 - `process_email` (строки 1085-1098) — шаг 3
-- `handle_contact` (строки 903-1040) — шаг 4
+- `on_contact` (фильтр `has_contact`) — шаг 4
 
 ### Шаг 1: Начало
 
@@ -591,44 +591,26 @@ await state.set_state(None)
    ↓
 2. MAX отправляет message_created с attachment type="contact"
    ↓
-3. handle_contact(event) вызывается (строки 903-1040)
+3. on_contact(event, contact, state) вызывается: фильтр-функция has_contact нашла
+   вложение Contact и передала его обработчику аргументом contact
    ↓
-4. Проверка FSM состояния:
-   state = event.data.get('state')
-   current_state_name = await state.get_state()
-   if current_state_name == RegistrationState.waiting_phone.full_name:
+4. Проверка подписи MAX и принадлежности контакта отправителю:
+   verified = contact.verify(event.bot.token, sender_id=event.user_id)
+   phone = contact.phone            # цифры из строки TEL карточки
    ↓
-5. Извлечение данных из VCARD:
-   for att in attachments:
-       if att.get('type') == 'contact':
-           payload = att.get('payload', {})
-           vcf = payload.get('vcf_info', '')
-           # Парсим VCARD
-           for line in vcf.split('\r\n'):
-               if line.startswith('FN:'):
-                   name = line[3:]
-               elif line.startswith('TEL'):
-                   phone = line.split(':')[-1]
+5. Проверка FSM состояния:
+   if await state.get_state() == RegistrationState.waiting_phone.full_name:
    ↓
-6. Извлечение всех данных из FSM:
+6. Контакт без подписи (прикреплён через 📎 или чужой) регистрацию не завершает:
+   бот просит нажать кнопку «Поделиться контактом» или отправить /cancel
+   ↓
+7. Извлечение всех данных из FSM и сброс состояния:
    reg_data = await state.get_data()
    # reg_data = {"name": "Иван", "age": 25, "email": "ivan@example.com"}
-   ↓
-7. Сброс FSM состояния:
    await state.set_state(None)
    ↓
-8. Отправка финального сообщения:
-   await event.answer(
-       "✅ **Регистрация завершена!**\n\n"
-       f"👤 Имя: {reg_data.get('name', '')}\n"
-       f"🔢 Возраст: {reg_data.get('age', '')}\n"
-       f"📧 Email: {reg_data.get('email', '')}\n"
-       f"📞 Телефон: `{phone_display}`\n\n"
-       "⚠️ Мы не храним ваши персональные данные!\n"
-       "Это демонстрация работы фреймворка.\n\n"
-       "Спасибо за регистрацию! 🎉\n\n"
-       "Отправьте /start для возврата в главное меню."
-   )
+8. Отправка финального сообщения без разметки (format="none": в тексте данные
+   пользователя), телефон маскируется: первые и последние две цифры
    ↓
 9. cleanup_middleware удаляет сообщение "Шаг 4/4: Поделитесь номером телефона:"
 ```
@@ -640,18 +622,14 @@ await state.set_state(None)
 **Итоговое сообщение:**
 
 ```
-✅ **Регистрация завершена!**
+✅ Регистрация завершена!
 
 👤 Имя: Иван
 🔢 Возраст: 25
 📧 Email: ivan@example.com
-📞 Телефон: ...1234
+📞 Телефон: 79…34
 
-⚠️ Мы не храним ваши персональные данные!
-Это демонстрация работы фреймворка.
-
-Спасибо за регистрацию! 🎉
-
+Мы не храним ваши персональные данные — это демонстрация фреймворка.
 Отправьте /start для возврата в главное меню.
 ```
 
@@ -1608,15 +1586,12 @@ await state.set_state(None)
    ↓
 5. Пользователь нажимает кнопку
    ↓
-6. handle_contact(event) обрабатывает контакт (строки 1000-1040)
+6. on_contact(event, contact, state) проверяет подпись MAX:
+   verified = contact.verify(event.bot.token, sender_id=event.user_id)
    ↓
-7. Отправка данных контакта:
-   await event.answer(
-       f"📱 **Контакт получен!**\n\n"
-       f"👤 **Имя:** {name}\n"
-       f"📞 **Телефон:** `{phone_display}`\n\n"
-       ...
-   )
+7. Ответ без разметки, телефон замаскирован:
+   "✅ Номер подтверждён: контакт подписан MAX и принадлежит вам." — либо
+   "⚠️ Номер НЕ подтверждён: отправьте свой контакт кнопкой из /contact."
 ```
 
 **Состояние FSM:** Не изменяется (если не в `RegistrationState.waiting_phone`)

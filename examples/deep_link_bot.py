@@ -4,7 +4,7 @@ Deep Link Bot — personal invite links via Max deep link API
 DEMONSTRATES
 ────────────
   • create_deep_link(username, payload)       — https://max.ru/<bot>?start=<payload>
-  • create_group_deep_link(username, gid, p)  — add bot to a group with payload
+  • create_group_deep_link(username, gid, p)  — link with add_to_group (not in MAX docs)
   • parse_deep_link(url)                      — extract bot_username, payload, group_id
   • StartCommand() filter                     — catches ?start= payload on bot_started
   • bot_started event                         — fired once when user opens the bot
@@ -39,7 +39,8 @@ HOW DEEP LINKS WORK IN MAX
   First visit:  Max fires bot_started event with event.payload = "<payload>"
   Return visit: Max sends a message "/start <payload>"; handled via StartCommand()
   Group link:   https://max.ru/<bot>?add_to_group=<gid>&start=<payload>
-                User is prompted to add the bot to group <gid>.
+                MAX documents only ?start= and ?startapp= links; this format is
+                not described on dev.max.ru and its behaviour is not confirmed.
 """
 
 import asyncio
@@ -47,6 +48,7 @@ import logging
 
 from aioscam import Bot, Dispatcher, Router, StartCommand, Command, BotCommand
 from aioscam.enums import ParseMode
+from aioscam.types.keyboard import InlineKeyboard
 from aioscam.utils.deep_linking import create_deep_link, create_group_deep_link, parse_deep_link
 from aioscam.utils.keyboard import KeyboardBuilder
 
@@ -81,19 +83,16 @@ async def on_bot_started(event):
 
 
 @router.message_created(StartCommand())
-async def on_start_with_deeplink(event):
+async def on_start_with_deeplink(event, start_payload):
     """
     Handles repeated deep link visits.
 
     After the first visit (bot_started), subsequent deep link clicks arrive as
-    a plain message "/start <payload>". StartCommand() catches this pattern and
-    exposes the payload via event.payload or the `start_payload` kwarg.
+    a plain message "/start <payload>". StartCommand() matches only when a
+    payload is present and passes it as the `start_payload` argument
+    (event.payload is filled only for bot_started).
     """
-    payload = event.payload or ""
-    if payload:
-        await _handle_deep_link_payload(event, payload)
-    else:
-        await cmd_start(event)
+    await _handle_deep_link_payload(event, start_payload)
 
 
 @router.message_created(Command("start"))
@@ -140,8 +139,10 @@ async def cmd_group(event):
     """
     Demonstrate create_group_deep_link().
 
-    This link type prompts the user to add the bot to a specific group.
-    The optional payload is delivered to the bot_added event.
+    MAX documents only ?start= (bots) and ?startapp= (mini-apps) deep links;
+    the add_to_group format is not described on dev.max.ru. The payload is NOT
+    delivered with bot_added: that event carries only chat_id and is_channel
+    (not even the user who added the bot).
     """
     bot_info = await event.bot.get_me()
     bot_username = bot_info.get("username", "your_bot")
@@ -156,8 +157,8 @@ async def cmd_group(event):
         "**Ссылки для добавления бота в группу:**\n\n"
         f"Без payload:\n`{link_plain}`\n\n"
         f"С payload:\n`{link_with_payload}`\n\n"
-        f"Когда пользователь открывает такую ссылку,\n"
-        f"Max предлагает добавить бота в группу #{example_group_id}."
+        f"Формат add_to_group в документации MAX не описан.\n"
+        f"Событие bot_added payload не содержит — только chat_id и is_channel."
     )
 
 
@@ -210,10 +211,10 @@ async def _handle_deep_link_payload(event, payload: str) -> None:
     await event.bot.send_message(chat_id=chat_id, text=text)
 
 
-def _invite_keyboard() -> KeyboardBuilder:
+def _invite_keyboard() -> InlineKeyboard:
     kb = KeyboardBuilder(inline=True)
     kb.callback("📤 Пригласить друга", "get_invite_link")
-    return kb
+    return kb.build()
 
 
 # ── Router wiring ─────────────────────────────────────────────────────────────

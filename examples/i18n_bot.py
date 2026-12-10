@@ -27,7 +27,8 @@ VISUAL IN MAX MESSENGER
 
 SETUP
 ─────
-  Create locales/ directory next to i18n_bot.py with:
+  The example reads the locales/ directory of the repository (one level above
+  examples/). For your own bot create a directory with:
 
     locales/en.json:
       {"greeting": "Hello!", "help": "Help text", "select_language": "Choose language",
@@ -48,10 +49,13 @@ HOW LOCALE DETECTION WORKS
   I18n reads it from event.user_locale via event.locale property.
   If the user manually selects a language, store it in event.data['locale']
   — it takes priority over the API-provided locale.
+  event.data lives for one update only, so the choice is kept in the FSM
+  storage and put back into event.data by locale_middleware on every update.
 """
 
 import asyncio
 import logging
+from pathlib import Path
 
 from aioscam import Bot, Dispatcher, Router, Command, BotCommand
 from aioscam.i18n import I18n
@@ -61,13 +65,27 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # ── I18n setup ────────────────────────────────────────────────────────────────
 
-# Path is relative to the working directory. Adjust if needed.
-i18n = I18n(path="locales", default_locale="en")
+# A relative path would depend on the directory the bot is started from.
+LOCALES_DIR = Path(__file__).resolve().parent.parent / "locales"
+i18n = I18n(path=str(LOCALES_DIR), default_locale="en")
 
 # ── Setup ─────────────────────────────────────────────────────────────────────
 
 dp = Dispatcher()
 router = Router()
+
+# ── Chosen language ────────────────────────────────────────────────────────────
+
+@router.middleware()
+async def locale_middleware(event, handler):
+    """Restore the language the user picked earlier (see handle_callback)."""
+    state = event.data.get("state")
+    if state:
+        chosen = (await state.get_data()).get("locale")
+        if chosen:
+            event.data["locale"] = chosen
+    return await handler(event)
+
 
 # ── Handlers ──────────────────────────────────────────────────────────────────
 
@@ -120,12 +138,13 @@ async def cmd_plural(event):
 
 
 @router.callback_query()
-async def handle_callback(event):
+async def handle_callback(event, state):
     """
     Language selection callback.
 
-    Storing locale in event.data['locale'] makes I18n use it for all
-    subsequent messages (takes priority over user_locale from Max API).
+    event.data['locale'] makes I18n use the chosen language for this update
+    (it takes priority over user_locale from Max API); saving it in the FSM
+    storage lets locale_middleware apply it to all following updates.
     """
     callback_data = event.callback_data or ""
     callback_id = event.callback_id
@@ -133,6 +152,7 @@ async def handle_callback(event):
     if callback_data.startswith("lang:"):
         locale = callback_data.split(":", 1)[1]
         event.data["locale"] = locale
+        await state.update_data(locale=locale)
         text = i18n(event, "lang_changed")
         await event.bot.send_callback(callback_id=callback_id, message=text)
     else:

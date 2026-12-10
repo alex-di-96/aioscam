@@ -7,8 +7,9 @@ DEMONSTRATES
   • state injection in handlers     (add `state` parameter to receive StateContext)
   • state.set_state() / get_state() — transition between states
   • state.update_data() / get_data()— store data between steps
-  • StateGuardMiddleware             (aioscam.middleware.manager)
-    blocks unknown commands while FSM is active, lets /cancel and /start through
+  • StateGuard                       (built into Dispatcher)
+    blocks unknown commands while FSM is active, lets /cancel and /start through;
+    state_guard_hint_func tells the user what input is expected
 
 COMMANDS
 ────────
@@ -43,24 +44,24 @@ import logging
 
 from aioscam import Bot, Dispatcher, Router, Command, BotCommand
 from aioscam.fsm import State, StatesGroup
-from aioscam.middleware.manager import StateGuardMiddleware
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 # ── Setup ─────────────────────────────────────────────────────────────────────
 
-dp = Dispatcher()
-router = Router()
-
-# StateGuardMiddleware blocks all commands EXCEPT /cancel and /start when FSM
-# is active. Custom hints tell the user what input is expected.
-guard = StateGuardMiddleware(hints={
+# The Dispatcher blocks all commands EXCEPT /cancel and /start while an FSM
+# state is active. The hint function tells the user what input is expected.
+# (A StateGuardMiddleware on the router would never get to answer: the
+# Dispatcher's own guard runs first.)
+STATE_HINTS = {
     "RegistrationState:waiting_name":  "ваше имя",
     "RegistrationState:waiting_age":   "ваш возраст (число)",
     "RegistrationState:waiting_email": "ваш email",
-})
-router.add_middleware(guard)
+}
+
+dp = Dispatcher(state_guard_hint_func=STATE_HINTS.get)
+router = Router()
 
 # ── FSM states ─────────────────────────────────────────────────────────────────
 
@@ -154,7 +155,7 @@ async def cmd_cancel(event, state):
     """
     Cancel active registration.
 
-    StateGuardMiddleware always lets /cancel through, so this handler fires
+    StateGuard always lets /cancel through, so this handler fires
     regardless of which FSM state is active.
     """
     current = await state.get_state()

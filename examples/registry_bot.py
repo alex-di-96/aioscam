@@ -94,18 +94,19 @@ async def cmd_chats(event):
 @router.message_created(Command("sync"))
 async def cmd_sync(event):
     """
-    Ручная реконсиляция:
-    1) best-effort bootstrap через deprecated GET /chats (пока Max его не отключил);
-    2) точечный GET /chats/{id} по каждому известному чату — 403/404 помечает
+    Ручная реконсиляция УЖЕ ИЗВЕСТНЫХ чатов. Новых чатов sync() не находит:
+    GET /chats удалён, реестр пополняется только из событий (или upsert_chat()),
+    а sync(bootstrap=True) бросает RemovedMethodError.
+    1) точечный GET /chats/{id} по каждому известному чату — 403/404 помечает
        чат удалённым (soft-delete), успех обновляет title/статус/участников;
-    3) права бота через GET /chats/{id}/members/me (TTL-кэш 1 час) — у Max НЕТ
-       события «права изменились», периодическая сверка — единственный способ.
+    2) права бота через GET /chats/{id}/members/me (TTL-кэш 1 час). Событие
+       bot_admin_permissions_changed MAX доставляет только через webhook; при
+       long polling периодическая сверка — единственный способ узнать о них.
     """
     stats = await registry.sync(event.bot)
     await event.answer(
         "🔄 Синхронизация завершена\n"
-        f"bootstrap: {stats['bootstrapped']} · проверено: {stats['checked']}\n"
-        f"обновлено: {stats['updated']} · удалено: {stats['removed']}"
+        f"проверено: {stats['checked']} · обновлено: {stats['updated']} · удалено: {stats['removed']}"
     )
 
 
@@ -123,8 +124,9 @@ async def main():
         BotCommand(name="sync",  description="Сверить реестр с API"),
     ])
 
-    # Стартовая сверка: подтягивает чаты, о которых бот узнал бы только
-    # по событиям — полезно на первом запуске.
+    # Стартовая сверка чатов, сохранённых в реестре прошлыми запусками: удалённые
+    # помечаются, названия и права обновляются. На первом запуске реестр пуст и
+    # сверять нечего — чаты появятся из событий.
     stats = await registry.sync(bot)
     logger.info(f"Startup sync: {stats}")
 

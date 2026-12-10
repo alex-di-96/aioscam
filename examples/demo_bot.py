@@ -28,8 +28,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-import os
-import sys
 import fcntl
 
 from aioscam import Bot, Dispatcher, Router, Command, StartCommand, F, StateFilter, BotCommand, I18n
@@ -53,7 +51,6 @@ except ImportError:
 import hashlib
 import base64
 import random
-import time
 
 # Session key — generated at bot start, links expire when bot restarts
 _DEEP_LINK_SESSION_KEY = random.randint(1, 255)
@@ -443,7 +440,7 @@ async def typing_middleware(event, handler):
     try:
         if event.chat_id:
             await event.bot.send_action(event.chat_id, SenderAction.TYPING_ON)
-    except:
+    except Exception:
         pass  # Игнорируем ошибки typing
     
     return await handler(event)
@@ -508,8 +505,10 @@ async def on_repeat_deeplink(event, state):
         # Notify inviter
         if inviter_chat_id:
             new_name = f"{first_name} {last_name}".strip() or "Пользователь"
+            # Получатель — диалог пригласившего. user_id новичка сюда передавать нельзя:
+            # chat_id и user_id указывали бы на разных адресатов.
             await event.bot.send_message(
-                chat_id=inviter_chat_id, user_id=user_id,
+                chat_id=inviter_chat_id,
                 text=f"🔔 **{new_name}** перешёл(а) по вашей ссылке! (повторный вход)",
             )
     else:
@@ -529,20 +528,11 @@ async def cmd_start(event, state):
         await state.set_state(None)
 
     # Получаем данные пользователя
+    # event.from_user — объект User и для сообщения, и для нажатия кнопки
     from_user = event.from_user
-    if from_user:
-        if hasattr(from_user, 'first_name'):
-            first_name = getattr(from_user, 'first_name', '')
-            last_name = getattr(from_user, 'last_name', '')
-            username = getattr(from_user, 'username', '')
-        elif isinstance(from_user, dict):
-            first_name = from_user.get('first_name', '')
-            last_name = from_user.get('last_name', '')
-            username = from_user.get('username', '')
-        else:
-            first_name = last_name = username = ''
-    else:
-        first_name = last_name = username = ''
+    first_name = (from_user.first_name if from_user else None) or ''
+    last_name = (from_user.last_name if from_user else None) or ''
+    username = (from_user.username if from_user else None) or ''
 
     name = f"{first_name} {last_name}".strip() or "Пользователь"
     username_line = f"🔗 @{username}\n" if username else ""
@@ -721,17 +711,42 @@ def has_contact(event):
 
 
 @main_router.message_created(has_contact)
-async def on_contact(event, contact):
+async def on_contact(event, contact, state):
     """
     Контакт получен: проверяем подпись MAX и принадлежность отправителю.
 
     Подпись есть только у контакта, отправленного кнопкой «Поделиться контактом».
     Карточка, прикреплённая через 📎, или чужой контакт проверку не проходят —
     такой номер нельзя использовать для входа или регистрации.
+
+    На шаге 4 регистрации (waiting_phone) подтверждённый контакт её завершает.
     """
     verified = contact.verify(event.bot.token, sender_id=event.user_id)
     phone = contact.phone or ""
     masked = f"{phone[:2]}…{phone[-2:]}" if len(phone) >= 6 else "скрыт"
+
+    if await state.get_state() == RegistrationState.waiting_phone.full_name:
+        if not verified:
+            await event.answer(
+                "⚠️ Номер не подтверждён. Нажмите кнопку «Поделиться контактом» "
+                "под сообщением шага 4 или отправьте /cancel.",
+                format="none",
+            )
+            return
+        reg_data = await state.get_data()
+        await state.set_state(None)
+        await event.answer(
+            "✅ Регистрация завершена!\n\n"
+            f"👤 Имя: {reg_data.get('name', '')}\n"
+            f"🔢 Возраст: {reg_data.get('age', '')}\n"
+            f"📧 Email: {reg_data.get('email', '')}\n"
+            f"📞 Телефон: {masked}\n\n"
+            "Мы не храним ваши персональные данные — это демонстрация фреймворка.\n"
+            "Отправьте /start для возврата в главное меню.",
+            format="none",  # в тексте есть данные пользователя — без разметки
+        )
+        return
+
     await event.answer(
         ("✅ Номер подтверждён: контакт подписан MAX и принадлежит вам." if verified
          else "⚠️ Номер НЕ подтверждён: отправьте свой контакт кнопкой из /contact.")
@@ -899,12 +914,9 @@ async def on_bot_started(event, state):
 
             # Send notification to inviter (if chat_id is available)
             if inviter_chat_id:
-                bot_me = await event.bot.get_me()
-                bot_username = bot_me.get('username', 'my_bot')
                 new_user_name = f"{first_name} {last_name}".strip() or "Новый пользователь"
                 await event.bot.send_message(
-                    chat_id=inviter_chat_id,
-                    user_id=user_id,  # use new user's ID for the message
+                    chat_id=inviter_chat_id,  # the inviter's dialog is the only recipient
                     text=f"🔔 **{new_user_name}** перешёл(а) по вашей ссылке и начал(а) общение с ботом!",
                 )
         else:
@@ -927,15 +939,14 @@ async def on_bot_started(event, state):
         await cmd_start(event, state)
 
 
-@main_router.message_created(F.message.body.text == "")
+# ~F...text: у сообщения без текста MAX присылает text и пустой строкой, и null.
+@main_router.message_created(~F.message.body.text)
 async def handle_contact(event):
     """
-    Обработка сообщений без текста (контакт, изображение и др.)
+    Обработка сообщений без текста: изображение в состоянии waiting_image —
+    скачать фото в память, PIL-обработка, отправить обратно.
 
-    Порядок проверок:
-    1. FSM waiting_image → скачать фото в память, PIL-обработка, отправить обратно
-    2. FSM waiting_phone → завершить регистрацию с телефоном
-    3. Обычный contact (вне FSM) → показать данные контакта
+    Контакты сюда не доходят: их раньше забирает on_contact (фильтр has_contact).
     """
     raw_data = event.data.get('raw_update', {})
     message = raw_data.get('message', {})
@@ -1023,62 +1034,6 @@ async def handle_contact(event):
                     "Нажмите кнопку для возврата в меню:",
                     keyboard=kb,
                 )
-            return
-
-    # ── 2–3. Contact handling (waiting_phone + regular) ────────────────────
-    for att in attachments:
-        if att.get('type') == 'contact':
-            payload = att.get('payload', {})
-            vcf = payload.get('vcf_info', '')
-            max_info = payload.get('max_info', {})
-
-            # Парсим VCARD
-            name = ""
-            phone = ""
-            for line in vcf.split('\r\n'):
-                if line.startswith('FN:'):
-                    name = line[3:]
-                elif line.startswith('TEL'):
-                    phone = line.split(':')[-1]
-
-            # Берём из max_info если VCARD пустой
-            if not name:
-                first = max_info.get('first_name', '')
-                last = max_info.get('last_name', '')
-                name = f"{first} {last}".strip()
-
-            phone_display = "Не указан"
-            if phone:
-                phone = phone.strip()
-                phone_display = f"...{phone[-4:]}" if len(phone) > 4 else phone
-
-            state = event.data.get('state')
-            if state:
-                current_state_name = await state.get_state()
-                if current_state_name == RegistrationState.waiting_phone.full_name:
-                    reg_data = await state.get_data()
-                    await state.set_state(None)
-                    await event.answer(
-                        "✅ **Регистрация завершена!**\n\n"
-                        f"👤 Имя: {reg_data.get('name', '')}\n"
-                        f"🔢 Возраст: {reg_data.get('age', '')}\n"
-                        f"📧 Email: {reg_data.get('email', '')}\n"
-                        f"📞 Телефон: `{phone_display}`\n\n"
-                        "⚠️ Мы не храним ваши персональные данные!\n"
-                        "Это демонстрация работы фреймворка.\n\n"
-                        "Спасибо за регистрацию! 🎉\n\n"
-                        "Отправьте /start для возврата в главное меню."
-                    )
-                    return
-
-            await event.answer(
-                f"📱 **Контакт получен!**\n\n"
-                f"👤 **Имя:** {name}\n"
-                f"📞 **Телефон:** `{phone_display}`\n\n"
-                f"⚠️ **Мы не храним и не собираем ваши персональные данные!**\n"
-                f"Это лишь демонстрация работы фреймворка.\n\n"
-                "Отправьте /start для возврата в главное меню."
-            )
             return
 
 
@@ -1297,17 +1252,7 @@ async def process_feedback_text(event, state):
     saved_data = await state.get_data()
     rating = saved_data.get('feedback_rating', '?')
     from_user = event.from_user
-    
-    # Get user name
-    if from_user:
-        if hasattr(from_user, 'first_name'):
-            name = f"{getattr(from_user, 'first_name', '')} {getattr(from_user, 'last_name', '')}".strip()
-        elif isinstance(from_user, dict):
-            name = f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip()
-        else:
-            name = "Пользователь"
-    else:
-        name = "Пользователь"
+    name = from_user.full_name if from_user else "Пользователь"
     
     await state.set_state(None)
     
@@ -1381,9 +1326,6 @@ async def catch_all_message(event):
     for att in attachments:
         att_info.append(f"type={att.get('type')}, payload_keys={list(att.get('payload', {}).keys())}")
 
-    # Check callback
-    callback = raw_data.get('callback', 'N/A')
-
     # Build debug info
     debug_lines = [
         f"🔍 **Debug Info:**",
@@ -1418,7 +1360,6 @@ async def catch_all_message(event):
                     new_name = f"{fn} {ln}".strip() or "Пользователь"
                     await event.bot.send_message(
                         chat_id=decoded["chat_id"],
-                        user_id=event.user_id,
                         text=f"🔔 **{new_name}** перешёл(а) по вашей ссылке! (через catch-all)",
                     )
         else:
@@ -1528,7 +1469,6 @@ async def handle_quiz_callback(event, state):
     if question < 3:
         next_q = question + 1
         await state.set_state(f"QuizState:question_{next_q}")
-        prev_answer = data.get('q1_answer', '') if question == 2 else ''
         questions = {
             2: ("✅ Правильно! Python!\n\n" if answer == "B" else "❌ Неверно! Правильный: B (Python)\n\n") +
                "Вопрос 2/3: Сколько API методов реализовано?\n"
@@ -1778,7 +1718,10 @@ async def handle_callback(event):
 
 # ==================== Setup Dispatcher ====================
 
-dp = Dispatcher()
+# Во время активного FSM-состояния StateGuard пропускает только перечисленные кнопки.
+# Ответы викторины (quiz:N:X) нажимаются именно в состоянии QuizState, поэтому без этого
+# разрешения викторина по кнопкам блокируется на первом же вопросе.
+dp = Dispatcher(state_guard_callbacks=['action:cancel', F.startswith('quiz:')])
 
 # Включаем middleware на роутер
 main_router.middleware()(cleanup_middleware)
@@ -1791,7 +1734,6 @@ dp.include_router(main_router)
 
 async def main():
     """Запуск бота"""
-    from aioscam import __version__
     from aioscam.config import get_config
     config = get_config()
     config.setup_logging()

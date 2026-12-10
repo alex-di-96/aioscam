@@ -133,6 +133,7 @@ async def main():
     except KeyboardInterrupt:
         pass
     finally:
+        await polls.close()
         await bot.close()
 
 

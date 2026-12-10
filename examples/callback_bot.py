@@ -64,7 +64,7 @@ router = Router()
 @router.message_created(Command("start"))
 async def cmd_start(event):
     """Show inline keyboard to demonstrate all three send_callback patterns."""
-    logger.info("cmd_start: user=%s", getattr(event.from_user, "user_id", "?"))
+    logger.info("cmd_start: user=%s", event.user_id)
     builder = KeyboardBuilder(inline=True)
     builder.callback("ℹ️ Ответ текстом", "cb:message")
     builder.callback("🔔 Ответ + уведомление", "cb:notify")
