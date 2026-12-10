@@ -240,10 +240,10 @@ git clone https://github.com/alex-di-96/aioscam.git
 cd aioscam
 pip install -e .
 
-# С поддержкой FastAPI
+# Вместе с FastAPI и uvicorn (адаптера в пакете нет — см. раздел Webhook)
 pip install aioscam[fastapi]
 
-# С поддержкой Litestar
+# Вместе с Litestar и uvicorn
 pip install aioscam[litestar]
 
 # Режим разработки (pytest, ruff, mypy)
@@ -735,6 +735,38 @@ await dp.handle_webhook(
     secret_token="your_secret",
 )
 ```
+
+`handle_webhook()` запускает встроенный сервер aiohttp; `AiohttpWebhookHandler` подключает тот же
+обработчик к вашему приложению aiohttp. Для других веб-фреймворков класса-адаптера нет: разберите
+тело запроса в `Update` и передайте его в `dp.feed_update()`. Extras `fastapi` и `litestar` только
+устанавливают эти фреймворки. Пример для FastAPI:
+
+```python
+import hmac
+
+from fastapi import FastAPI, Header, HTTPException, Request
+
+from aioscam import Bot, Dispatcher
+from aioscam.types import Update
+
+SECRET = "my_secret"          # секрет, переданный в bot.subscribe_webhook(url, secret=SECRET)
+app = FastAPI()
+bot, dp = Bot(), Dispatcher()
+
+
+@app.post("/webhook")
+async def webhook(request: Request, x_max_bot_api_secret: str = Header(default="")):
+    if not hmac.compare_digest(x_max_bot_api_secret.encode(), SECRET.encode()):
+        raise HTTPException(status_code=401)
+    try:
+        update = Update(**await request.json())
+    except Exception:
+        return {"ok": True, "skipped": True}  # неразбираемое событие Max доставлял бы повторно
+    await dp.feed_update(bot, update)  # ошибка обработчика даёт HTTP 500, и Max повторит доставку
+    return {"ok": True}
+```
+
+Max ждёт ответ 30 секунд; долгую работу передавайте в свою очередь.
 
 ---
 

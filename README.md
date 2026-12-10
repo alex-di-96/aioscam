@@ -239,7 +239,7 @@ documentation, the OpenAPI schema and the official SDKs. The checklist is in
 - 🌍 **I18n** — JSON-based translations, auto locale from `user_locale`
 - 📋 **Bot Commands** — `set_my_commands()`; runtime version: `bot.framework_version`
 - 🗑️ **Message Management** — delete, pin, edit
-- 🌐 **Webhook** — aiohttp, FastAPI, Litestar
+- 🌐 **Webhook** — built-in aiohttp server; any other web framework through `dp.feed_update()`
 - 📡 **Polling** — long-polling with exponential backoff
 - 🛡️ **Rate Limiter** — token bucket, 429 retry, exponential backoff
 - 🔒 **Security** — webhook secret token, circular router detection
@@ -260,8 +260,9 @@ pip install -e .
 ```
 
 ```bash
-pip install aioscam[fastapi]   # FastAPI webhook
-pip install aioscam[litestar]  # Litestar webhook
+pip install aioscam[ai]        # optional AI assistant (OpenAI-compatible gateways)
+pip install aioscam[fastapi]   # installs FastAPI and uvicorn next to the framework
+pip install aioscam[litestar]  # installs Litestar and uvicorn next to the framework
 pip install aioscam[dev]       # pytest, ruff, mypy
 ```
 

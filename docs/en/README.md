@@ -240,8 +240,8 @@ git clone https://github.com/alex-di-96/aioscam.git
 cd aioscam
 pip install -e .
 
-pip install aioscam[fastapi]   # FastAPI webhook
-pip install aioscam[litestar]  # Litestar webhook
+pip install aioscam[fastapi]   # installs FastAPI and uvicorn next to the framework
+pip install aioscam[litestar]  # installs Litestar and uvicorn next to the framework
 pip install aioscam[dev]       # pytest, ruff, mypy
 ```
 
@@ -568,6 +568,38 @@ bot = Bot(rate_limit=RateLimitConfig.relaxed())  # 30 req/s
 await dp.handle_webhook(bot=bot, host="0.0.0.0", port=8080,
                         path="/webhook", secret_token="secret")
 ```
+
+`handle_webhook()` starts the built-in aiohttp server; `AiohttpWebhookHandler` mounts the
+same handler into your own aiohttp application. There is no adapter class for other web
+frameworks: parse the body into an `Update` and pass it to `dp.feed_update()`. The `fastapi`
+and `litestar` extras only install those frameworks. With FastAPI:
+
+```python
+import hmac
+
+from fastapi import FastAPI, Header, HTTPException, Request
+
+from aioscam import Bot, Dispatcher
+from aioscam.types import Update
+
+SECRET = "my_secret"          # the secret passed to bot.subscribe_webhook(url, secret=SECRET)
+app = FastAPI()
+bot, dp = Bot(), Dispatcher()
+
+
+@app.post("/webhook")
+async def webhook(request: Request, x_max_bot_api_secret: str = Header(default="")):
+    if not hmac.compare_digest(x_max_bot_api_secret.encode(), SECRET.encode()):
+        raise HTTPException(status_code=401)
+    try:
+        update = Update(**await request.json())
+    except Exception:
+        return {"ok": True, "skipped": True}  # Max would redeliver an update that cannot be parsed
+    await dp.feed_update(bot, update)  # a handler error becomes HTTP 500 and Max redelivers
+    return {"ok": True}
+```
+
+Max expects the answer within 30 seconds; hand long work over to a queue of your own.
 
 ---
 

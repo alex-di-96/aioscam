@@ -48,7 +48,7 @@ Features
 - 🎭 **Magic Filters** - Declarative event filtering
 - 📦 **FSM** - Finite state machine with MemoryStorage
 - 🛡️ **StateGuard** - Blocks unauthorized commands during FSM states
-- 🌐 **Webhook support** - aiohttp, FastAPI, Litestar
+- 🌐 **Webhook support** - built-in aiohttp server; other frameworks through ``dp.feed_update()``
 - 📡 **Polling mode** - Long-polling with exponential backoff
 
 Contents
