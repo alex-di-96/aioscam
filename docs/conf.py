@@ -2,7 +2,9 @@
 # https://www.sphinx-doc.org/en/master/usage/configuration.html
 
 import os
+import re
 import sys
+from pathlib import Path
 sys.path.insert(0, os.path.abspath('..'))
 
 from aioscam import __version__
@@ -27,7 +29,7 @@ extensions = [
 ]
 
 templates_path = ['_templates']
-exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store']
+exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store', 'DEVBOT_*.md', 'MAX_API_CHEATSHEET.md']
 
 # -- MyST configuration (Markdown support) -----------------------------------
 
@@ -35,11 +37,35 @@ myst_enable_extensions = [
     'colon_fence',
     'deflist',
 ]
+myst_heading_anchors = 6
+
+
+def rewrite_repository_links(app, docname, source):
+    """Keep repository-relative Markdown usable when Sphinx builds only docs/."""
+    document = Path(app.srcdir) / (docname + '.md')
+    if not document.is_file():
+        return
+    docs_root = Path(app.srcdir).resolve()
+    repository = docs_root.parent
+
+    def replace(match):
+        path, separator, fragment = match.group(1).partition('#')
+        destination = (document.parent / path).resolve()
+        if destination.is_relative_to(repository) and not destination.is_relative_to(docs_root):
+            relative = destination.relative_to(repository).as_posix()
+            return '](https://github.com/alex-di-96/aioscam/blob/main/' + relative + (separator + fragment if separator else '') + ')'
+        return match.group(0)
+
+    source[0] = re.sub(r'\]\((\.\./[^)]+)\)', replace, source[0])
+
+
+def setup(app):
+    app.connect('source-read', rewrite_repository_links)
 
 # -- Options for HTML output -------------------------------------------------
 
 html_theme = 'furo'
-html_static_path = ['_static']
+html_static_path = ['_static'] if (Path(__file__).parent / '_static').is_dir() else []
 html_title = f'AioScam {version}'
 html_favicon = None
 

@@ -4,14 +4,15 @@ Async Python framework for building Max messenger bots, inspired by aiogram arch
 
 ## Version
 
-**v0.3.0** — Latest (2026-11-10)
+**v0.3.0** — 2026-12-10
 
 ### What's new in v0.3.0
 
 A full review release: every module of the framework was re-read against the
-official MAX documentation and SDKs (synced on 2026-11-10), the bots built on
-it were re-tested, and the optional AI branch was hardened for real traffic.
-Details: [ROADMAP](ROADMAP.md#v030--2026-11-10), [MAX upstream sync](docs/UPSTREAM_REVIEW_AND_AI_PLAN.md),
+official MAX documentation and SDKs (synced on 2026-11-10, re-checked on
+2026-12-07), the bots built on it were re-tested, and the optional AI branch was
+hardened for real traffic.
+Details: [ROADMAP](ROADMAP.md#v030--2026-12-10), [MAX upstream sync](docs/UPSTREAM_REVIEW_AND_AI_PLAN.md),
 [API reference](docs/MAX_API_REFERENCE.md), [AI guide](docs/AI_GATEWAY.md).
 
 **Fixed**
@@ -28,6 +29,26 @@ Details: [ROADMAP](ROADMAP.md#v030--2026-11-10), [MAX upstream sync](docs/UPSTRE
   was passed to `Bot(token=...)`.
 - `event.answer()` failed for events without a sender (channel posts).
 - Only HTTP 200 counted as success; any 2xx does now.
+- A refusal that MAX reports as HTTP 200 with `"success": false` raised a plain
+  `ApiError` whatever the cause. The error codes `not.found` and `chat.denied`
+  now raise `NotFoundError` and `ForbiddenError`, as HTTP 404 and 403 do.
+- `event.from_user` of a button press was a raw dict while a message gave a
+  `User`, so `event.from_user.first_name` failed in callback handlers. It is a
+  `User` now.
+- `event.hide_keyboard()` and `event.answer_and_hide_keyboard()` removed every
+  attachment of the message, so a photo with buttons lost the photo. Only the
+  inline keyboard is removed or replaced now.
+- `event.data["raw_update"]` held `None` for every field MAX did not send, so the
+  documented `raw.get("message", {}).get("body", {}).get("attachments", [])`
+  failed on a plain text message; attachment types were enum members instead of
+  strings. It now holds plain JSON values and omits fields whose value is `None`.
+- `I18n` preferred the `user_locale` of the update over the language stored in
+  `event.data["locale"]`, so a language the user picked was ignored.
+- An invalid `AIOSCAM_ENV` value attached a handler to the root logger, after
+  which the application's own `logging.basicConfig()` did nothing.
+- The startup report printed "/start — None" for a command without a description.
+- `pydantic` 2.0.0–2.0.2 satisfied the declared requirement but the package did
+  not import on them; the requirement is `pydantic>=2.0.3`.
 - Markdown helpers produced wrong syntax: underline is `++text++` and a mention is
   `[Name](max://user/<id>)`.
 - `get_me()` returned stale commands after `set_my_commands()`.
@@ -73,9 +94,34 @@ Details: [ROADMAP](ROADMAP.md#v030--2026-11-10), [MAX upstream sync](docs/UPSTRE
   `revoke_user()` closes a blocked user's open mini-apps at once.
 - AI: per-user limits (`AIUsageLimiter`), persistent history
   (`SQLiteHistoryStore`), typing indicator, token usage and safe diagnostics.
+- `get_messages(before=..., after=...)` and
+  `send_comment(..., disable_link_preview=True)` (MAX API schema 0.0.34);
+  `Subscription.time` and `Subscription.update_types`.
 
 **Migration notes**
 
+- Python **3.11 or newer** is required. Python 3.9 and 3.10 have reached upstream
+  end of life. The dependency floors are now `aiohttp>=3.14.4` and
+  `python-dotenv>=1.2.2`; the FastAPI extra requires `fastapi>=0.141.1` and
+  `starlette>=1.3.1`. Recreate an older environment before upgrading.
+- The WebApp example binds to `127.0.0.1` by default. Set `API_HOST=0.0.0.0`
+  explicitly when a container or another host must reach its HTTP listener;
+  public deployments should terminate HTTPS at a reverse proxy.
+- Tell API errors apart by `exc.code` (a string such as `not.found`), not by the
+  message text: MAX may change the text. A `delete_message()` of a message that
+  is already gone now raises `NotFoundError` — still an `ApiError`.
+- In a callback handler `event.from_user` is a `User`: replace
+  `event.from_user["first_name"]` / `.get(...)` with attribute access.
+  `update.callback["user"]` stays the dict MAX sent.
+- `event.data["raw_update"]` no longer contains keys with `None` values: use
+  `.get()` instead of indexing a field that MAX may omit.
+- `I18n` uses `event.data["locale"]` before `user_locale`. `event.data` lives for
+  one update — see `examples/i18n_bot.py` for keeping the choice.
+- `event.hide_keyboard()` keeps the other attachments of the message. To remove
+  them as before, call `bot.edit_message(message_id, attachments=[])`.
+- A `bot_added` update no longer carries `user` (MAX, November 2026):
+  `event.user_id` and `event.from_user` are `None` in such a handler;
+  `event.answer()` replies to the chat.
 - A callable passed as a filter is now *called*. If you passed one by mistake,
   the handler will start (correctly) rejecting events.
 - Handlers may name their first parameter freely; `data` is always passed when
@@ -101,18 +147,30 @@ Details: [ROADMAP](ROADMAP.md#v030--2026-11-10), [MAX upstream sync](docs/UPSTRE
   and nonempty `types` raise `ValueError`. Use `from_time` / `to_time` in milliseconds.
 - Parent middleware wraps nested routers. A matching handler stops propagation even
   when it returns `None`.
-- `ChatRegistry.sync()` no longer calls removed `GET /chats`; `bootstrap=True` is legacy-only.
+- `ChatRegistry.sync()` no longer calls removed `GET /chats`; `bootstrap=True` raises
+  `RemovedMethodError`.
 - Use `X-Max-Bot-Api-Secret`, and supply the same secret to `subscribe_webhook()` and
   your webhook handler.
 
-Verification (2026-11-11): **1232 passed, 6 skipped** on Python 3.12.3 and on
-Python 3.9.25 (the six skips need optional Pillow). The suite includes the Node
-checks of the page-side code (`tests/test_max_bridge.js`, `tests/test_max_session.js`);
-the demo pages were also driven in a real headless browser with every third-party
-host blocked. Paid live tests are excluded with `--ignore=tests/live`.
-Not verified against a live MAX client in
-this release: contact signatures, the restored `add_chat_members`,
-`notify=False`, and WebApp sessions inside the MAX client.
+Verification (2026-12-10), offline, from a clean copy of the repository without a
+`.env`: **1491 passed, 1 skipped** on Python 3.11.15 and on Python 3.13.13,
+**1492 passed** on Python 3.12.3 with every optional test dependency installed,
+and **1483 passed, 9 skipped** on the lowest dependency versions `pyproject.toml`
+allows (the skips need optional Pillow or SQLAlchemy). The suite includes the Node
+checks of the page-side code (`tests/test_max_bridge.js`, `tests/test_max_session.js`)
+and runs every file of `examples/` through its own entry point against a loopback
+MAX API that checks each request against the documented contract. The demo pages
+were driven in a real headless browser with every third-party host blocked in
+November; they have not changed since and that run was not repeated. Paid live
+tests are excluded with `--ignore=tests/live`.
+
+Nothing in this release was verified against a live MAX client or the live MAX
+API: contact signatures, the restored `add_chat_members`, `notify=False`, the new
+markup, WebApp sessions inside the MAX client, `hide_keyboard()` on a message with
+media, and the error codes of HTTP 200 refusals are implemented from the
+documentation, the OpenAPI schema and the official SDKs. The checklist is in
+[ROADMAP](ROADMAP.md#не-проверено-вживую-нужна-проверка-на-тестовом-боте);
+`examples/live_checks.py` has the `/check_*` commands for it.
 
 ### What's new in v0.2.2
 
@@ -191,7 +249,7 @@ this release: contact signatures, the restored `add_chat_members`,
 - 📇 **ChatRegistry** — bot-side chat list (Max removed `GET /chats`), persisted polling marker
 - 🗳️ **Polls & Quizzes** — `PollManager` emulation with `/poll` command (no native polls in Max API)
 - 🔐 **Mintsifry CA bundled** — works with `platform-api2.max.ru` out of the box, no system cert install
-- 📦 **Python 3.9–3.12**
+- 📦 **Python 3.11+** (tested on 3.11, 3.12 and 3.13)
 
 ## Installation
 
@@ -467,10 +525,13 @@ AIOSCAM_ENV=prod   # debug | test | prod
 ## Testing
 
 ```bash
-python -m pytest tests/ -v
+pip install -e ".[ai]" pytest pytest-asyncio pillow
+python -m pytest tests -q --ignore=tests/live
 ```
 
-**714/714 tests passing (100%)**
+The suite is offline: it needs no bot token and opens no connection outside
+loopback. `tests/live` holds opt-in paid checks of an AI gateway. Current numbers
+are in the [release notes](#whats-new-in-v030) above.
 
 ## Example Bots
 

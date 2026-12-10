@@ -7,9 +7,9 @@ AioScam Documentation
    :target: https://pypi.org/project/aioscam/
    :alt: PyPI
 
-.. image:: https://img.shields.io/badge/python-3.9%2B-blue
+.. image:: https://img.shields.io/badge/python-3.11%2B-blue
    :target: https://www.python.org/
-   :alt: Python 3.9+
+   :alt: Python 3.11+
 
 Installation
 ------------
@@ -65,6 +65,16 @@ Contents
    :caption: Русский
 
    ru/README
+
+.. toctree::
+   :maxdepth: 2
+   :caption: Guides and API compatibility
+
+   GETTING_STARTED
+   AI_GATEWAY
+   MAX_API_REFERENCE
+   MAX_PROFILE_COMPATIBILITY
+   UPSTREAM_REVIEW_AND_AI_PLAN
 
 Links
 -----

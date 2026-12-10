@@ -1,8 +1,8 @@
 # AioScam — Documentation (EN)
 
-**v0.2.2** | [Русский](../ru/README.md)
+**v0.3.0** | [Русский](../ru/README.md)
 
-Local changes after v0.2.2: [fixes and migration](../../README.md#unreleased--api-refresh-and-review-fixes),
+What changed in v0.3.0: [fixes and migration notes](../../README.md#whats-new-in-v030),
 [current MAX API contracts](../MAX_API_REFERENCE.md).
 
 ## Table of Contents
@@ -250,7 +250,13 @@ and `pydantic`, both already required by the base package. There is no `aioscam[
 because there is nothing extra to install; a plain `pip install aioscam` already gives you
 `validate_init_data`, `EventStreamManager`, and `WebAppMiddleware`.
 
-**Requirements:** Python 3.9–3.12, aiohttp>=3.9, aiofiles>=23.0, pydantic>=2.0, magic-filter>=1.0
+**Requirements:** Python 3.11+, aiohttp>=3.14.4, python-dotenv>=1.2.2,
+aiofiles>=23.0, pydantic>=2.0.3, magic-filter>=1.0. The `fastapi` extra requires
+fastapi>=0.141.1 and starlette>=1.3.1.
+
+`examples/webapp_bot.py` binds HTTP to `API_HOST=127.0.0.1` by default;
+`API_PORT` defaults to 8080. Set `API_HOST=0.0.0.0` explicitly for access from
+another host or container, and terminate public HTTPS at a reverse proxy.
 
 ---
 
@@ -374,6 +380,7 @@ await bot.download_file(path, url, token)           # → HTTP status code
 ```python
 @router.message_created(F.message.body.text == "")
 async def handle_media(event):
+    # raw_update: the parsed update as plain JSON values; None fields are absent
     raw = event.data.get("raw_update", {})
     attachments = raw.get("message", {}).get("body", {}).get("attachments", [])
     for att in attachments:
@@ -422,12 +429,17 @@ await dp.start_polling(bot, backlog="collapse")
 | `payload` | str\|None | Deep link payload |
 | `locale` | str\|None | User locale (BCP 47) |
 | `callback_data` | str\|None | Callback button data |
-| `from_user` | User\|None | Sender object |
+| `from_user` | User\|None | Sender object; for a button press — the user who pressed it. `None` for events without a user (`bot_added`, channel posts) |
 
 ```python
 await event.answer("Text", keyboard=kb, format="markdown")
 await event.hide_keyboard("New text")
 ```
+
+`hide_keyboard()` and `answer_and_hide_keyboard()` remove or replace only the inline
+keyboard: the photo, file or other attachments of the message stay. An attachment that
+cannot be sent back (it has no token) raises `ValueError` before any request — use
+`bot.edit_message()` with the attachments the message should have.
 
 ---
 
@@ -529,8 +541,14 @@ info = parse_deep_link(link)  # {"bot_username": "mybot", "start": "ref_123"}
 ```python
 from aioscam import I18n
 i18n = I18n(path="locales/", default_locale="en")
-text = i18n.get("welcome", locale=event.locale or "en")
+text = i18n(event, "welcome")                 # locale of the event
+text = i18n.translate("ru", "welcome")        # explicit locale, no event
 ```
+
+The locale of an event is `event.data["locale"]` when a handler or middleware set it (the
+user's own choice), otherwise `user_locale` from the Max update, otherwise `default_locale`.
+`event.data` lives for one update: keep the choice in your storage and put it back in a
+middleware — see `examples/i18n_bot.py`.
 
 ---
 
@@ -725,9 +743,10 @@ stats = await registry.sync(bot)
 # {'bootstrapped': N, 'checked': N, 'updated': N, 'removed': N}
 ```
 
-`sync()` does a best-effort bootstrap via the deprecated `GET /chats` (while Max still
-answers it), then per-chat `GET /chats/{id}` lookups (403/404 → removed) and refreshes the
-bot's permissions via `GET /chats/{id}/members/me` with a TTL cache (1 hour by default).
+`sync()` checks every known chat with `GET /chats/{id}` (403/404 → removed) and refreshes
+the bot's permissions via `GET /chats/{id}/members/me` with a TTL cache (1 hour by default).
+It cannot discover chats: Max removed `GET /chats`, so `bootstrapped` is always 0 and
+`sync(bot, bootstrap=True)` raises `RemovedMethodError`.
 
 Example: `examples/registry_bot.py`.
 
@@ -823,6 +842,12 @@ except BotTokenError as e:
 (`WebAppSignatureError`, `WebAppExpiredError`, `WebAppMissingFieldError`, `WebAppParseError`,
 `FeatureUnavailableError`) all carry a sensible default hint — override it with `hint=...` on the
 raise if you need something more specific.
+
+`ApiError.code` is the MAX error code — a string such as `not.found` or `chat.denied`, or
+`None`. Max asks to tell errors apart by it, not by the message text. Some methods report a
+refusal as HTTP 200 with `"success": false`; that raises `ApiError` as well, and the codes
+`not.found` and `chat.denied` raise `NotFoundError` and `ForbiddenError`. The list of such
+methods is in the [API reference](../MAX_API_REFERENCE.md#ошибки-http-200-не-означает-успех).
 
 ---
 

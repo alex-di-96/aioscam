@@ -1,7 +1,8 @@
 # MAX Bot API — справочник AioScam
 
-Проверено по официальной документации **6–7 сентября 2026 года**, дополнено по сверке
-**10 ноября 2026 года** (раздел [«Сверка 10 ноября 2026»](#сверка-10-ноября-2026)).
+Проверено по официальной документации **6–7 сентября 2026 года**, дополнено по сверкам
+**10 ноября** (раздел [«Сверка 10 ноября 2026»](#сверка-10-ноября-2026)) и **7 декабря
+2026 года** (раздел [«Сверка 7 декабря 2026»](#сверка-7-декабря-2026)).
 Это описание контрактов API и их отображения на методы фреймворка; живые запросы к боту
 при обновлении справочника не выполнялись.
 
@@ -68,14 +69,16 @@ AioScam сохраняет уже полученную часть backlog при
 | `edit_message(message_id, ...)` | `PUT /messages?message_id=...` |
 | `delete_message(message_id)` | `DELETE /messages?message_id=...` |
 | `get_message(message_id)` | `GET /messages/{messageId}` |
-| `get_messages(...)` | `GET /messages`; query: `chat_id`, `message_ids`, `count`, `from`, `to` |
+| `get_messages(...)` | `GET /messages`; query: `chat_id`, `message_ids`, `count`, `from`, `to`, `before`, `after` |
 | `send_callback(callback_id, ...)` | `POST /answers?callback_id=...`, также `disable_link_preview` |
 | `get_video(video_token)` | `GET /videos/{videoToken}` |
 
 Для чтения списка сообщений нужен `chat_id` или список `message_ids`.
 Размер страницы `count` — 1–100, ответ содержит массив `messages`.
 В AioScam `from_time` и `to_time` соответствуют полям `from` и `to`
-(Unix timestamp в миллисекундах). Старый `limit` сохранён как псевдоним `count`.
+(Unix timestamp в миллисекундах). В схеме OpenAPI эта пара помечена устаревшей в пользу
+`before` / `after` — они доступны как одноимённые аргументы; страница метода описывает
+только `from` / `to`. Старый `limit` сохранён как псевдоним `count`.
 Платформа не поддерживает `offset` и `types` в этом методе:
 непустые старые аргументы теперь вызывают ValueError.
 [Чтение сообщений](https://dev.max.ru/docs-api/methods/GET/messages).
@@ -109,8 +112,8 @@ JSON сообщения содержит `text`, `attachments`, `link`, `notify`
 `GET /chats` удалён с июня 2026. `POST /subscriptions` не возвращает готовый список
 чатов — он подписывает на события, из которых приложение собирает идентификаторы.
 `ChatRegistry` выполняет эту задачу и поддерживает soft-delete.
-`sync()` по умолчанию сверяет только известные чаты; `bootstrap=True` оставлен
-для старых совместимых серверов.
+`sync()` сверяет только известные чаты; `bootstrap=True` выдаёт `RemovedMethodError`
+до HTTP-запроса.
 [Замена GET /chats](https://dev.max.ru/docs-api/methods/GET/chats).
 
 | Операция | HTTP-контракт |
@@ -128,7 +131,9 @@ JSON сообщения содержит `text`, `attachments`, `link`, `notify`
 В августе в PATCH чата добавлено `description`; пустая строка удаляет описание.
 Также поддерживаются `icon`, `title`, `pin`, `notify`.
 [Изменение чата](https://dev.max.ru/docs-api/methods/PATCH/chats/-chatId-).
-Поле `is_channel` события `bot_added` отличает канал от группы.
+Поле `is_channel` события `bot_added` отличает канал от группы. С ноября 2026 в этом
+событии нет поля `user`: `event.user_id` и `event.from_user` равны `None`,
+`event.answer()` отвечает по `chat_id`.
 [События](https://dev.max.ru/docs-api/objects/Update).
 
 ## Комментарии к постам — август 2026
@@ -148,7 +153,9 @@ JSON сообщения содержит `text`, `attachments`, `link`, `notify`
 
 Комментарии содержат текст, `format` и ссылку `link` на комментарий-ответ.
 Вложения и пересылка комментариев не поддерживаются. Для отправки нужны включённые
-комментарии и права `read_all_messages` / `write`.
+комментарии и права `read_all_messages` / `write`. Превью ссылок отключает
+query-параметр `disable_link_preview` (`send_comment(..., disable_link_preview=True)`):
+он есть в схеме OpenAPI и Go SDK v3, на странице метода не описан.
 [Отправка](https://dev.max.ru/docs-api/methods/POST/messages/-messageId-/comments).
 
 Редактирование зависит от авторства и права `edit`; удаление чужих комментариев —
@@ -210,6 +217,8 @@ Multipart-файл отправляется на полученный URL в п�
 
 `delete_chat()` и поиск чата по публичному имени сохранены, но эти операции не входят
 в подтверждённый выше текущий публичный контракт; их работа зависит от сервера.
+Путей `DELETE /chats/{chatId}` и `GET /chats/{chatLink}` нет ни в схеме OpenAPI, ни на
+dev.max.ru; официальные SDK эти вызовы удалили (TypeScript — в августе, Go — в v3).
 
 [Официальная история изменений API](https://dev.max.ru/docs-api/changelog-api).
 
@@ -290,3 +299,55 @@ clipboard`. Типа `chat` в документации нет. До 210 кно�
 Подпись контакта; что именно «ограничено» в `POST /chats/{chatId}/members`; поведение
 `notify=False`; отображение `notification` из `POST /answers` (в описании метода поля нет);
 ответ сервера на слишком длинное имя файла.
+
+## Сверка 7 декабря 2026
+
+Источники: журнал изменений API, страница [«Общее описание»](https://dev.max.ru/docs-api),
+страницы методов, `api-schema` 0.0.34, Go SDK (ветки v2 и v3, тег v3.0.0-rc.1),
+TypeScript SDK. Полный перечень источников и вершин —
+в [сверке с командой MAX](UPSTREAM_REVIEW_AND_AI_PLAN.md#сверка-7-декабря-2026-перед-публикацией-030).
+
+### Ошибки: HTTP 200 не означает успех
+
+MAX возвращает ошибку одним из двух способов, в зависимости от метода.
+
+| Ответ сервера | Методы | В AioScam |
+| --- | --- | --- |
+| HTTP 200 и тело `{"success": false, "code": "not.found", "message": "..."}` | `POST` и `DELETE /subscriptions`; `POST /chats/{chatId}/members`; `DELETE /chats/{chatId}/members/me`; `DELETE /chats/{chatId}/pin`; `DELETE /chats/{chatId}/members`; `POST /chats/{chatId}/actions`; `PUT` и `DELETE /messages` | `ApiError`; при `code` `not.found` — `NotFoundError`, при `chat.denied` — `ForbiddenError` |
+| HTTP 4xx и тело `{"code": "...", "message": "..."}` | остальные | исключение по HTTP-статусу: 401, 403, 404, 429, прочие — `ApiError` |
+
+MAX просит различать ошибки по `code`, а не по тексту `message`: текст может меняться.
+Поле `code` — строка вида `some.error` (в документации названы `not.found`, `chat.denied`,
+`proto.payload`), может отсутствовать или быть `null`. В исключении это `exc.code`, полный
+ответ — `exc.response`. При 5xx тело в этом формате не возвращается.
+
+```python
+from aioscam.exceptions import ApiError, ForbiddenError, NotFoundError
+
+try:
+    await bot.delete_message(message_id)
+except NotFoundError:
+    pass  # сообщение уже удалено
+except ForbiddenError:
+    await event.answer("Боту не хватает прав в этом чате")
+except ApiError as exc:
+    logger.warning("MAX отказал: code=%s", exc.code)
+```
+
+Для `add_chat_members()` отказ содержит `failed_user_ids` и `failed_user_details`
+(`error_code` — `add.participant.privacy` или `add.participant.not.found`); при отказе
+они находятся в `exc.response`.
+
+### Остальное
+
+| Что | Контракт | В AioScam |
+| --- | --- | --- |
+| `bot_added` (ноябрь) | поле `user` больше не возвращается | событие обрабатывается без отправителя |
+| `User.name` | «устаревшее поле, скоро будет удалено» | имя собирается из `first_name` / `last_name` |
+| `GET /messages` | в схеме `from` / `to` устарели, добавлены `before` / `after` | аргументы `before=`, `after=`; старые сохранены |
+| `POST /messages/{messageId}/comments` | query `disable_link_preview` (схема, Go SDK v3) | `send_comment(..., disable_link_preview=True)` |
+| `GET /subscriptions` | элемент — `{url, time, update_types}` | `Subscription.time`, `Subscription.update_types` |
+| `video_type` у видео | из Go SDK v3 удалён; в документации и схеме его не было | `Video.video_type` — необязательное поле чтения |
+
+Не подтверждено на живом боте: набор значений `code`; как `before` / `after` соотносятся
+с `from` / `to`; ответ сервера на `DELETE /chats/{chatId}` и `GET /chats/{chatLink}`.

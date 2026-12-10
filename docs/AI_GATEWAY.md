@@ -156,7 +156,7 @@ await dp.start_polling(bot, concurrent_updates=True, handle_signals=True)
 
 В локальном `.env` задайте поля из `.env.example`:
 
-```dotenv
+```ini
 TIMEWEB_AI_API_KEY=your_gateway_key
 TIMEWEB_AI_MODEL=provider/model-id-from-gateway
 # Необязательно: пусто или отсутствует — доступ всем пользователям бота.

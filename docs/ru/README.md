@@ -1,8 +1,8 @@
 # AioScam — Документация (RU)
 
-**v0.2.2** | [English](../en/README.md)
+**v0.3.0** | [English](../en/README.md)
 
-Локальные изменения после v0.2.2: [исправления и миграция](../../README.md#unreleased--api-refresh-and-review-fixes),
+Что изменилось в v0.3.0: [исправления и миграция](../../README.md#whats-new-in-v030),
 [актуальные контракты MAX API](../MAX_API_REFERENCE.md).
 
 ## Оглавление
@@ -255,7 +255,13 @@ pip install aioscam[dev]
 Отдельного `aioscam[webapp]` нет и не нужен: обычный `pip install aioscam` уже даёт
 `validate_init_data`, `EventStreamManager` и `WebAppMiddleware`.
 
-**Требования:** Python 3.9–3.12, aiohttp>=3.9, aiofiles>=23.0, pydantic>=2.0, magic-filter>=1.0
+**Требования:** Python 3.11+, aiohttp>=3.14.4, python-dotenv>=1.2.2,
+aiofiles>=23.0, pydantic>=2.0.3, magic-filter>=1.0. Для extra `fastapi`:
+fastapi>=0.141.1 и starlette>=1.3.1.
+
+В `examples/webapp_bot.py` HTTP слушает `API_HOST=127.0.0.1` по умолчанию,
+порт задаётся через `API_PORT` (8080). Для доступа из другого контейнера или
+хоста явно задайте `API_HOST=0.0.0.0`; публичный HTTPS обслуживает reverse proxy.
 
 ---
 
@@ -287,7 +293,7 @@ asyncio.run(main())
 ```
 
 `.env`:
-```env
+```ini
 MAX_BOT_TOKEN=ваш_токен
 AIOSCAM_ENV=prod   # debug | test | prod
 ```
@@ -414,7 +420,7 @@ b = InputMediaBuffer(bytes_data, "file", UploadType.FILE)  # явный тип
 ### Скачивание входящих медиа
 
 ```python
-# Из raw_update в хендлере:
+# Из raw_update в хендлере (разобранное событие обычными JSON-значениями; полей со значением None нет):
 raw = event.data.get("raw_update", {})
 attachments = raw.get("message", {}).get("body", {}).get("attachments", [])
 
@@ -486,7 +492,7 @@ await dp.start_polling(bot, backlog="collapse")
 | `locale` | str\|None | Локаль пользователя |
 | `callback_data` | str\|None | Данные callback-кнопки |
 | `callback_id` | str\|None | ID callback (для send_callback) |
-| `from_user` | User\|None | Отправитель |
+| `from_user` | User\|None | Отправитель; для нажатия кнопки — нажавший пользователь. `None` для событий без пользователя (`bot_added`, посты каналов) |
 | `message` | Message\|None | Объект сообщения |
 
 **Методы:**
@@ -495,6 +501,11 @@ await event.answer("Текст", keyboard=kb, format="markdown")
 await event.hide_keyboard("Новый текст")
 await event.answer_and_hide_keyboard("Текст", keyboard=new_kb)
 ```
+
+`hide_keyboard()` и `answer_and_hide_keyboard()` убирают или заменяют только inline-клавиатуру:
+фото, файл и другие вложения сообщения остаются. Если вложение нельзя отправить повторно
+(у него нет токена), до запроса выдаётся `ValueError` — вызовите `bot.edit_message()` с нужным
+списком вложений.
 
 ---
 
@@ -673,10 +684,15 @@ i18n = I18n(path="locales/", default_locale="ru")
 
 @router.message_created(Command("start"))
 async def cmd_start(event):
-    locale = event.locale or "ru"
-    text = i18n.get("welcome", locale=locale)
-    await event.answer(text)
+    await event.answer(i18n(event, "welcome"))        # локаль события
+
+text = i18n.translate("en", "welcome")                # явная локаль, без события
 ```
+
+Локаль события — это `event.data["locale"]`, если её задал обработчик или middleware (выбор
+самого пользователя), иначе `user_locale` из события Max, иначе `default_locale`.
+`event.data` живёт одно событие: храните выбор в своём хранилище и возвращайте его в
+middleware — см. `examples/i18n_bot.py`.
 
 Файл `locales/ru.json`:
 ```json
@@ -893,9 +909,10 @@ stats = await registry.sync(bot)
 # {'bootstrapped': N, 'checked': N, 'updated': N, 'removed': N}
 ```
 
-`sync()` делает best-effort bootstrap через deprecated `GET /chats` (пока Max его не отключил),
-затем точечные `GET /chats/{id}` по каждому известному чату (403/404 → removed) и обновляет
-права бота через `GET /chats/{id}/members/me` с TTL-кэшем (по умолчанию час).
+`sync()` проверяет каждый известный чат через `GET /chats/{id}` (403/404 → removed) и
+обновляет права бота через `GET /chats/{id}/members/me` с TTL-кэшем (по умолчанию час).
+Новые чаты он не находит: Max удалил `GET /chats`, поэтому `bootstrapped` всегда 0, а
+`sync(bot, bootstrap=True)` выдаёт `RemovedMethodError`.
 
 Пример: `examples/registry_bot.py`.
 
@@ -990,6 +1007,12 @@ except BotTokenError as e:
 (`WebAppSignatureError`, `WebAppExpiredError`, `WebAppMissingFieldError`, `WebAppParseError`,
 `FeatureUnavailableError`) несут дефолтный hint — переопределяется через `hint=...` при raise,
 если нужна более конкретная подсказка.
+
+`ApiError.code` — код ошибки MAX: строка вида `not.found` или `chat.denied`, либо `None`.
+Max просит различать ошибки по нему, а не по тексту сообщения. Часть методов сообщает об
+отказе ответом HTTP 200 с `"success": false` — это тоже `ApiError`, а коды `not.found` и
+`chat.denied` дают `NotFoundError` и `ForbiddenError`. Список таких методов —
+в [справочнике API](../MAX_API_REFERENCE.md#ошибки-http-200-не-означает-успех).
 
 ---
 

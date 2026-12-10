@@ -67,12 +67,12 @@ bot = Bot(timeout=60)
 
 - `get_me()` - Get bot information
 - `send_message(chat_id, text, keyboard, format, autosplit=False)` - Send text message; autosplit=True splits text >4000 chars into multiple messages
-- `edit_message(chat_id, message_id, text)` - Edit message
+- `edit_message(message_id, text=...)` - Edit message
 - `delete_message(message_id)` - Delete message (matches Go SDK)
 - `get_message(message_id)` - Get single message
-- `get_messages(chat_id, limit, offset)` - Get messages list
+- `get_messages(chat_id, count=..., before=..., after=...)` - Get messages list
 - `pin_message(chat_id, message_id)` - Pin message
-- `delete_pin_message(message_id)` - Unpin message
+- `delete_pin_message(chat_id)` - Unpin message
 - `send_callback(callback_id, message, notification, keyboard)` - Answer callback (with optional inline keyboard)
 - `send_action(chat_id, action)` - Send typing indicator
 - `send_photo(chat_id, photo, caption)` - Send photo (file or URL)
@@ -89,7 +89,7 @@ bot = Bot(timeout=60)
 - `remove_member_chat(chat_id, user_id)` - Remove member
 - `get_updates(marker, limit, timeout)` - Get updates (polling)
 - `subscribe_webhook(url)` - Subscribe webhook
-- `unsubscribe_webhook()` - Unsubscribe webhook
+- `unsubscribe_webhook(url)` - Unsubscribe webhook
 
 ### Dispatcher
 
@@ -395,6 +395,12 @@ except ApiError as e:
 except NetworkError as e:
     print(f"Network error: {e}")
 ```
+
+`e.code` is the MAX error code — a string such as `not.found` or `chat.denied`, or `None`.
+Tell errors apart by it, not by the message text. Some methods report a refusal as
+HTTP 200 with `"success": false`; that raises `ApiError` too, and the codes `not.found` and
+`chat.denied` raise `NotFoundError` and `ForbiddenError`. The methods are listed in the
+[API reference](MAX_API_REFERENCE.md#ошибки-http-200-не-означает-успех).
 
 Every exception carries a `.hint` with a concrete cause/fix, appended automatically to `str(e)`:
 

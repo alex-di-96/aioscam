@@ -1,5 +1,49 @@
 # Сверка с командой MAX и план AioScam
 
+## Сверка 7 декабря 2026 (перед публикацией 0.3.0)
+
+Источники те же: dev.max.ru и организация `max-messenger`. Прочитаны журналы изменений,
+страницы затронутых методов, диффы схемы и SDK. Живые запросы к боту не выполнялись.
+
+| Источник | Проверенная вершина | Дата | Что нового после 10 ноября |
+|---|---|---|---|
+| [Журнал API](https://dev.max.ru/docs-api/changelog-api) | — | ноябрь 2026 | поле `code` в ответах с `success: false`; из `bot_added` убрано поле `user` |
+| [Общее описание API](https://dev.max.ru/docs-api) | — | — | HTTP 200 не означает успех: девять методов сообщают об отказе телом `{"success": false, "code", "message"}` |
+| [OpenAPI](https://github.com/max-messenger/api-schema) | `0016ff3b8cd5` (0.0.34) | 2026-11-10 | `code` в `SimpleQueryResult`; остальное — правки текста |
+| [Go SDK, v2](https://github.com/max-messenger/max-bot-api-client-go) | `54a9aaaa91c0` (тег v2.5.0 — `7dc41d9c4210`) | 2026-11-17 | схема в репозитории обновлена до 0.0.34, тесты в CI; код клиента не менялся |
+| Go SDK, ветка v3 | `6a4a22716036` (тег v3.0.0-rc.1 — `e630148f4c20`) | 2026-12-04 | кандидат в релиз: чистка устаревшего и новые параметры, см. ниже |
+| [TypeScript SDK](https://github.com/max-messenger/max-bot-api-client-ts) | `b12659d052ac` | 2026-11-27 | пакет переименован в `@maxhub/max-bot-api-client-ts`; контракт не менялся |
+| [Python-репозиторий](https://github.com/max-messenger/max-botapi-python) | `4a286baa06d3` | 2025-07-30 | без изменений |
+| [maxbot](https://github.com/max-messenger/maxbot) | `f498e9853585` | 2026-11-19 | один коммит «add go sum» |
+
+Новые репозитории организации (`max-bot-nestjs-template`, `max-bot-api-client-pascal`,
+`schema-sync`, `max-message-template-go`) и ноябрьские пункты журнала платформы (шаблон
+NestJS, STG, STG-Lite, MAX Front App, раздел платёжных партнёров) контракт Bot API не
+меняют; их код не изучался.
+
+| Изменение MAX | Состояние в AioScam 0.3.0 |
+|---|---|
+| Отказ приходит как HTTP 200 с `success: false` и `code` | Такой ответ и раньше поднимал `ApiError`; теперь `code` `not.found` и `chat.denied` дают `NotFoundError` и `ForbiddenError`, как при HTTP 404 и 403. `exc.code` — строка |
+| В `bot_added` больше нет `user` | Событие маршрутизируется, `event.user_id` и `event.from_user` равны `None`, `event.answer()` отвечает по `chat_id`; закреплено тестом |
+| У `User` поле `name` помечено «устаревшее, скоро будет удалено» | `User.full_name` собирается из `first_name` / `last_name`; `name` читается только как запасной вариант |
+| Go v3: `GET /messages` принимает `before` / `after`, `from` / `to` больше не отправляются (в схеме они `deprecated`) | `get_messages(before=..., after=...)`; `from_time` / `to_time` сохранены — страница метода на dev.max.ru описывает только их |
+| Go v3: `disable_link_preview` у `POST /messages/{id}/comments` (в схеме параметр есть) | `send_comment(..., disable_link_preview=True)` |
+| Go v3: подписка — `{url, time, update_types}`, без `version` и `self_signed_cert` | `Subscription.time`, `Subscription.update_types`; лишних полей AioScam не отправлял |
+| Go v3: `AddMembers` возвращает `failed_user_ids` / `failed_user_details` | При отказе они доступны в `ApiError.response`, при успехе — в результате `add_chat_members()` |
+| Go v3 удалил `EditMyInfo` (`PATCH /me`) и `DeleteChat`; TS SDK ещё в августе убрал `getChatByLink` | `set_bot_info()` уже был заглушкой. `delete_chat()` и `get_chat_by_link()` по-прежнему отправляют запрос: в схеме и документации этих путей нет, отказ сервера вживую не проверен |
+| Go v3 удалил `video_type` (был в v2.4.6–v2.5.0) | `Video.video_type` остаётся необязательным полем чтения |
+| Go v3: `WithUpdateTypes` для long polling | `get_updates(types=[...])` уже был |
+| TS, ветка `feature/schema-sync`: `video_token` подставляется в путь | `get_video()` уже строит `/videos/{token}` |
+
+Заголовки `X-Max-Client-*` по-прежнему не отправляются: требований к сторонним клиентам
+MAX не публиковал.
+
+Не проверено на живом боте: какие ещё значения принимает `code`; семантика `before` /
+`after` относительно `from` / `to`; ответ сервера на `DELETE /chats/{chatId}` и
+`GET /chats/{chatLink}`.
+
+---
+
 ## Сверка 10 ноября 2026 (релиз 0.3.0)
 
 Источники те же — организация `max-messenger` и dev.max.ru; патчи и тексты страниц
@@ -115,8 +159,8 @@ Python-репозиторий MAX не обновлялся с июля 2025 г�
 
 Проверка кода на момент этой сверки: **928 passed, 6 skipped** на Python 3.12.3
 (полный offline-прогон; шесть пропусков — опциональный Pillow; платный live-тест
-Gateway исключён через `--ignore=tests/live`). Цифры релиза 0.3.0, включая прогон
-на Python 3.9, — в [ROADMAP](../ROADMAP.md).
+Gateway исключён через `--ignore=tests/live`). Актуальные проверки релиза 0.3.0
+и нового минимального Python 3.11 — в [ROADMAP](../ROADMAP.md).
 
 ## Этапы после сверки
 
